@@ -1,0 +1,357 @@
+// SprayLib.shaderinc - shared code of the thrown snow (scripts/fx/Spray.lua, Grains.lua).
+// Port of Cold Smoke src/10_spray.js GROUND_SSL / FLIGHT_SSL / PUFF_SSL / GLINT_SSL and src/02_shaderlib.js
+// SL.sprayTau / SL.common (screenRay, lampLight).
+// Include with:  #include "res://Shaders/BLGL/Spray/SprayLib.shaderinc"
+//
+// Frame: everything here is the ORIGINAL render frame (x right, y up, downhill -z, minus the floating origin), as the
+// launch records are. oE() converts to engine space (z negated) for clip positions and engine built-ins. Globals
+// vectors (u_sunDir, u_wind, u_player, u_lamp, u_lampDir) are engine space and are converted where they are read.
+// Stage built-ins are not visible inside helpers: vertex() passes vp = PROJECTION_MATRIX * VIEW_MATRIX and
+// pvp = PROJECTION_MATRIX * u_prevView.
+//
+// Sun visibility: the original reads its 62 m sun shadow map (shadowFast). spraySunVis() = the sun depth map of
+// render/SunDepth.lua (lib/SkiShadow.shaderinc: trees, the skier, animals, gates, the near terrain inside its box) times
+// sprayShadow(), the terrain's horizon toward the sun (the same test as AirLib's mountainVis, reaching past the box).
+
+#ifndef SKI_SPRAYLIB_SHADERINC
+#define SKI_SPRAYLIB_SHADERINC
+
+#include "res://Shaders/lib/Globals.shaderinc"
+#include "res://Shaders/lib/Common.shaderinc"
+#include "res://Shaders/lib/SkiShadow.shaderinc"
+#include "res://Shaders/BLGL/Spray/SpraySunTau.shaderinc"
+
+uniform vec4 u_camPosO;      // camera position (original render frame), w game time (U.camPos)
+uniform vec4 u_camR;         // camera right, w tan(fovY / 2)   (U.camRight)
+uniform vec4 u_camU;         // camera up, w aspect             (U.camUp)
+uniform vec4 u_camF;         // camera forward, w near          (U.camFwd)
+uniform vec4 u_recOff;       // ring anchor minus the floating origin: record position + u_recOff = render position
+uniform vec4 u_hx = vec4(1.0, 0.0, 0.0, -10000.0);   // height binding (Terrain.heightBinding(1).xf)
+uniform vec4 u_hcol;         // x: the level's first column in the H atlas, y: 1 = bound
+uniform vec4 u_lf;           // Tracks.liftU in render space: xy centre (x, z), z depth D, w deep 0..1
+uniform vec4 u_ns;           // terrain NS atlas, level 3: x column, y row, z HREF_SLOPE, w bound 0/1
+uniform vec4 u_nsb;          // Terrain.sunBinding(3).xf
+
+uniform highp sampler2D t_height : filter_nearest, repeat_disable;
+uniform highp sampler2D spray_ns : filter_nearest, repeat_disable;
+
+vec3 oE(vec3 p) { return vec3(p.x, p.y, -p.z); }
+vec3 sunO() { return oE(u_sunDir.xyz); }
+vec3 windO() { return oE(u_wind.xyz); }
+
+// the skier's headlamp (SL.common lampLight), original frame
+float lampCone(float c)
+{
+    float s = smoothstep(0.80, 0.998, c);
+    return 0.06 * smoothstep(0.30, 0.85, c) + s * s + 0.9 * pow(smoothstep(0.955, 0.999, c), 3.0);
+}
+vec3 lampLightO(vec3 wp)
+{
+    vec3 r = vec3(0.0);
+    if (u_lamp.w > 0.0)
+    {
+        vec3 d = wp - oE(u_lamp.xyz);
+        float r2 = dot(d, d);
+        float c = dot(d, oE(u_lampDir.xyz)) / sqrt(max(r2, 1e-4));
+        r = vec3(1.0, 0.85, 0.64) * (u_lamp.w * lampCone(c) / (r2 + 30.0));
+    }
+    return r;
+}
+
+// view ray through an NDC point (SL.common screenRay), original frame, not normalised
+vec3 screenRayO(vec2 ndc)
+{
+    vec2 slope = ndc * vec2(u_camR.w * u_camU.w, u_camR.w);
+    return u_camF.xyz + u_camR.xyz * slope.x + u_camU.xyz * slope.y;
+}
+
+// one record texel: record i, vec4 k of K per record, 256 records per row (scripts/fx/SprayRing.lua)
+vec4 recFetch(sampler2D recs, int i, int k, int K)
+{
+    return texelFetch(recs, ivec2((i % 256) * K + k, i / 256), 0);
+}
+
+// scene depth (raw, from the depth copy) -> distance along the camera axis, capped at the far plane.
+// lz = linDepthCoef(INV_PROJECTION_MATRIX * (0, 0, 0, 1), INV_PROJECTION_MATRIX * (0, 0, 1, 1)), made in fragment():
+// INV_PROJECTION_MATRIX cannot be handed to a helper (its lowering, SurfaceGodotInvProjectionMul, is not declared
+// there). That lowering is not a plain matrix product: it returns w = 1 and z = -(linear depth), so view z and w are
+// NOT linear in the raw depth (the earlier interpolation of z and w gave ~the far plane for every pixel, and the puffs
+// were never hidden by the skier, the skis or the snow). What holds for any perspective projection, reversed or not,
+// is that 1 / (linear depth) is linear in the raw depth: lz = (1 / lin(0), 1 / lin(1) - 1 / lin(0)).
+vec4 linDepthCoef(vec4 vA, vec4 vB)
+{
+    float iA = max(vA.w, 1e-9) / max(-vA.z, 1e-9);
+    float iB = max(vB.w, 1e-9) / max(-vB.z, 1e-9);
+    return vec4(iA, iB - iA, 0.0, 0.0);
+}
+float linDepthFrom(float d, vec4 lz)
+{
+    return min(1.0 / max(lz.x + lz.y * d, 1e-9), u_camBasis.w);
+}
+
+// ---------------------------------------------------------------- the snow surface (GROUND_SSL, PUFF_SSL groundS)
+
+float hTexel(int col, ivec2 i) { return texelFetch(t_height, ivec2(col + i.x, i.y), 0).x; }
+float groundH(vec3 p)
+{
+    float r = -10000.0;
+    if (u_hcol.y > 0.5)
+    {
+        vec2 g = p.xz * u_hx.x + u_hx.yz;
+        vec2 c0 = floor(g);
+        vec2 f = g - c0;
+        ivec2 i0 = ivec2(c0) & ivec2(255);
+        ivec2 i1 = (ivec2(c0) + ivec2(1)) & ivec2(255);
+        int col = int(u_hcol.x);
+        float h00 = hTexel(col, i0);
+        float h10 = hTexel(col, ivec2(i1.x, i0.y));
+        float h01 = hTexel(col, ivec2(i0.x, i1.y));
+        float h11 = hTexel(col, i1);
+        r = mix(mix(h00, h10, f.x), mix(h01, h11, f.x), f.y) + 0.36 * p.z + u_hx.w;
+    }
+    return r;
+}
+// near the skier the terrain raises the powder by the depth the skis ride at (Tracks.lift, the same numbers)
+float groundS(vec3 p)
+{
+    float d = length(p.xz - u_lf.xy);
+    return groundH(p) + u_lf.z * (1.0 - smoothstep(mix(1.0, 3.0, u_lf.w), mix(2.15, 7.5, u_lf.w), d));
+}
+
+// ---------------------------------------------------------------- the flight in closed form (FLIGHT_SSL)
+
+struct Fly
+{
+    vec3 pos;
+    vec3 vel;
+    vec3 run;
+};
+Fly snowFly(vec3 p0, vec3 v0, float t, float L, float tb, float vs, float wk)
+{
+    Fly f;
+    float s0 = length(v0);
+    vec3 dir = v0 / max(s0, 1e-4);
+    float eb = exp(-t / tb);
+    float q = s0 * tb / L * (1.0 - eb);
+    float ts = max(vs / 9.81, 0.03);
+    float es = exp(-t / ts);
+    vec3 vT = windO() * wk + vec3(0.0, -vs, 0.0);
+    f.run = dir * (L * log(1.0 + q));
+    f.pos = p0 + f.run + vT * (t - ts * (1.0 - es));
+    f.vel = dir * (s0 * eb / (1.0 + q)) + vT * (1.0 - es);
+    return f;
+}
+
+// ---------------------------------------------------------------- one puff now (PUFF_SSL puffState)
+
+struct PuffS
+{
+    vec3 pos;
+    vec3 vel;
+    vec3 sm;
+    float r;
+    float dens;
+    float lf;
+    float t;
+};
+// a0 = (launch position, t0), a1 = (launch velocity, seed), a2 = (brake L, fall speed, life, r0),
+// a3 = (growth, optical depth, fineness, stretch). a0.xyz already in render space.
+PuffS puffState(vec4 a0, vec4 a1, vec4 a2, vec4 a3)
+{
+    PuffS s;
+    s.pos = vec3(0.0); s.vel = vec3(0.0); s.sm = vec3(0.0); s.r = 0.0; s.dens = 0.0; s.lf = 0.0; s.t = 0.0;
+    float t = u_camPosO.w - a0.w;
+    float life = a2.z;
+    if (t > 0.0 && t < life)
+    {
+        float seed = a1.w;
+        float fine = a3.z;
+        // (the fine dust is carried by the air entirely: whatever the wind does, it does; a clot hardly notices)
+        Fly fy = snowFly(a0.xyz, a1.xyz, t, a2.x, mix(2.2, 0.45, fine), a2.y, mix(0.3, 1.0, smoothstep(0.45, 0.85, fine)));
+        vec3 pos = fy.pos;
+        s.vel = fy.vel;
+        // billows: each lump of the fine part is carried round in an eddy of its own
+        float fr = smoothstep(0.35, 0.8, fine);
+        vec2 hd0 = a1.xz;
+        float hl = length(hd0);
+        vec3 hd = vec3(0.7071, 0.0, 0.7071);
+        if (hl > 0.05) { hd = vec3(hd0.x / hl, 0.0, hd0.y / hl); }
+        float A = (0.10 + 0.32 * fract(seed * 3.71)) * fr * (1.0 - exp(-t / 0.4));
+        float tr = 1.6;
+        float om = 0.8 + 1.6 * fract(seed * 11.3);
+        float ang = seed * 6.2832 + om * tr * (1.0 - exp(-t / tr));
+        vec3 sd = vec3(-hd.z, 0.0, hd.x);
+        pos += A * (hd * (cos(ang) - 0.6) + vec3(0.0, 1.0, 0.0) * (sin(ang) + 0.35) + sd * (0.6 * sin(ang * 1.37 + seed * 17.0)));
+        // the top of a thrown sheet keeps rolling up and back for a second: the crest of the curtain climbs
+        pos.y += fr * 0.32 * sat(a1.y / 4.0) * (1.0 - exp(-t / 0.9));
+        float r = a2.w + a3.x * pow(t, 0.72);
+        // drawn out along its way only while it still flies fast; what hangs on is combed a little by the wind
+        s.sm = s.vel * (0.07 * a3.w * (1.0 - smoothstep(0.06, 0.22, t))) + windO() * (0.06 * fr * smoothstep(0.6, 2.5, t));
+        // back on the snow: a clot fades where it lands, the fine part runs out along it and slides downhill
+        float g0 = groundS(pos);
+        float gy = g0 + r * 0.28;
+        float pen = max(gy - pos.y, 0.0);
+        float tg = pen / max(a2.y, 0.15);
+        float onG = sat(pen / max(r * 0.4, 0.04)) * fr;
+        if (onG > 0.0)
+        {
+            float gx = groundS(pos + vec3(0.6, 0.0, 0.0)) - g0;
+            float gz = groundS(pos + vec3(0.0, 0.0, 0.6)) - g0;
+            float gl = length(vec2(gx, gz));
+            vec2 dn = vec2(0.0);
+            if (gl > 1e-4) { dn = -vec2(gx, gz) / gl; }
+            float run = 0.85 * 1.1 * (1.0 - exp(-tg / 1.1)) * smoothstep(0.0, 0.12, gl / 0.6) * onG;
+            pos.x += dn.x * run;
+            pos.z += dn.y * run;
+            r *= 1.0 + 0.75 * sqrt(tg) * onG;
+            // (and it lies flat: wider than it is tall)
+            vec2 ch = vec2(u_camR.x, u_camR.z);
+            float chl = max(length(ch), 1e-3);
+            s.sm += vec3(ch.x / chl, 0.0, ch.y / chl) * (r * 1.3 * onG * sat(tg * 2.0));
+            pos.y = g0 + (gx * dn.x + gz * dn.y) / 0.6 * run + r * 0.28;
+        }
+        float landed = mix(sat(1.0 - pen / 0.35), 1.0, fr);
+        // ...and the coarse snow on its way back down thins before it touches: no pale lid lying on the slope
+        float settle = mix(1.0, smoothstep(0.30, 1.10, (pos.y - g0) / r), sat(-s.vel.y * 2.5) * smoothstep(0.25, 0.8, t) * (1.0 - fr));
+        if (onG <= 0.0) { pos.y = max(pos.y, gy); }
+        float lf = t / life;
+        s.pos = pos; s.r = r; s.lf = lf; s.t = t;
+        // the mass spreads as the puff grows (optical depth ~ 1/r^2); fades in fast, out slowly
+        s.dens = a3.y * pow(a2.w / r, 1.9) * smoothstep(0.0, 0.03, t) * pow(1.0 - lf, 1.3) * landed * settle;
+    }
+    return s;
+}
+
+// (the cloud between a point and the sun: sprayTau(), SpraySunTau.shaderinc)
+
+// ---------------------------------------------------------------- the sun at a point (stands in for shadowFast)
+
+vec4 nsTexel(ivec2 t) { return texelFetch(spray_ns, ivec2(int(u_ns.x), int(u_ns.y)) + (t & ivec2(255)), 0); }
+// 1 = the sun's disc stands above the mountain's crest toward it (the terrain's baked horizon, level 3)
+float sprayShadow(vec3 p)
+{
+    float r = 1.0;
+    if (u_ns.w > 0.5)
+    {
+        vec2 st = (p.xz * u_nsb.x + u_nsb.yz) * 256.0 - 0.5;
+        vec2 i = floor(st);
+        vec2 f = st - i;
+        ivec2 c = ivec2(i);
+        vec4 s = mix(mix(nsTexel(c), nsTexel(c + ivec2(1, 0)), f.x), mix(nsTexel(c + ivec2(0, 1)), nsTexel(c + ivec2(1, 1)), f.x), f.y);
+        float gy = s.z + u_ns.z * p.z + u_nsb.w;
+        vec3 L = sunO();
+        float tanE = L.y / max(length(L.xz), 1e-3);
+        float hgt = max(p.y - gy, 0.0);
+        r = smoothstep(-0.010, 0.022, tanE - s.x + hgt * s.y);
+    }
+    return r;
+}
+// the sun at a point of the spray (original frame): shadowFast(p, bias) of the sun depth map x the mountain's horizon
+float spraySunVis(vec3 p, float bias)
+{
+    return sprayShadow(p) * sunShadowO(p, bias);
+}
+// a puff's own (10_spray.js L683-L686): four taps round the lump, sp already moved toward the sun, rr apart
+float spraySunVis4(vec3 sp, float rr, float bias)
+{
+    vec3 L = sunO();
+    vec3 lx = normalize(cross(vec3(0.0, 1.0, 0.0), L));
+    vec3 ly = cross(L, lx);
+    return sprayShadow(sp) * 0.25 * (sunShadowO(sp + lx * rr, bias) + sunShadowO(sp - lx * rr, bias)
+                                   + sunShadowO(sp + ly * rr, bias) + sunShadowO(sp - ly * rr, bias));
+}
+
+// ---------------------------------------------------------------- crystals as points of light (GLINT_SSL)
+
+struct GlintV
+{
+    vec4 clip;
+    vec2 uv;
+    vec4 shp;
+    vec4 col;
+};
+GlintV glintCull()
+{
+    GlintV g;
+    g.clip = vec4(2.0, 2.0, 2.0, 1.0);       // outside the clip volume: the quad is dropped
+    g.uv = vec2(0.0); g.shp = vec4(0.0); g.col = vec4(0.0);
+    return g;
+}
+// corner: quad corner (-1..1). pos/vel: render-space position and velocity (original frame). seed 0..1. power: light
+// of the crystal. vis: sun visibility. The original's per-crystal scene-depth cull is the hardware depth test here
+// (the quad is drawn at the crystal's own depth).
+GlintV glintQuad(vec2 corner, vec3 pos, vec3 vel, float seed, float power, float vis, float rmin0, float shutK, mat4 vp, mat4 pvp)
+{
+    GlintV g = glintCull();
+    vec3 rel = pos - u_camPosO.xyz;
+    float zv = dot(rel, u_camF.xyz);
+    vec4 cp = vp * vec4(oE(pos), 1.0);
+    vec2 ndc = cp.xy / max(cp.w, 1e-4);
+    if (zv >= 0.12 && power > 0.0 && abs(ndc.x) <= 1.25 && abs(ndc.y) <= 1.25)
+    {
+        // where it was one shutter ago -> streak
+        vec4 pp = pvp * vec4(oE(pos - vel * u_misc.z), 1.0);
+        vec2 mv = vec2(0.0);
+        if (pp.w > 0.05) { mv = (ndc - pp.xy / pp.w) * vec2(0.5, -0.5) * u_res.xy * (u_dof.w * shutK / max(u_misc.z, 0.004)); }
+        float ml = length(mv);
+        vec2 ax = vec2(1.0, 0.0);
+        if (ml > 0.25) { ax = mv / ml; }
+        // circle of confusion (px): sharp at the skier, soft discs close to the lens
+        float sc = u_res.y / 1170.0;
+        float coc = min(u_dof.y * abs(1.0 / u_dof.x - 1.0 / zv), u_dof.z) * sc;
+        float rmin = max(0.62 * sc, rmin0);
+        float rad = sqrt(coc * coc + rmin * rmin);
+        ml = min(ml, 0.16 * u_res.y) * mix(min(1.0, 2.2 * sc / rad), 1.0, sat(shutK - 1.0));
+        float hl = ml * 0.5;
+        vec2 ext = vec2(hl + rad + 1.0, rad + 1.0);
+        vec2 lp = corner * ext;
+        vec2 opx = ax * lp.x + vec2(-ax.y, ax.x) * lp.y;
+        g.clip = vec4((ndc + opx * vec2(2.0, -2.0) * u_res.zw) * cp.w, cp.z, cp.w);
+        g.uv = lp;
+        g.shp = vec4(hl, rad, coc / max(rad, 0.01), zv);
+        // light: a tumbling plate, mostly a faint forward-scattered spark, now and then a mirror flash of the sun
+        vec3 V = -rel / max(length(rel), 1e-3);
+        vec3 L = sunO();
+        vec3 Hh = normalize(V + L);
+        float tm = u_camPosO.w;
+        float a1 = seed * 311.7 + tm * (2.2 + 5.0 * fract(seed * 17.31));
+        float a2 = seed * 127.1 + tm * (1.7 + 4.0 * fract(seed * 43.77));
+        vec3 nrm = vec3(sin(a1) * cos(a2), cos(a1), sin(a1) * sin(a2));
+        float fl = pow(abs(dot(nrm, Hh)), 90.0);
+        float ci = sat(dot(Hh, L));
+        float fres = 0.04 + 0.96 * pow(1.0 - ci, 5.0);
+        float mu = dot(-V, L);
+        float fwd = 0.5 * hg(mu, 0.84) + 0.5 * hg(mu, 0.3);
+        float e = power * vis * (fwd * 1.5 + fl * (0.5 + 13.0 * fres));
+        float area = 3.14159 * rad * rad + 4.0 * rad * hl;
+        float k = (3.14159 * 0.85 * 0.85 * sc * sc) / pow(area, 0.78);
+        vec3 hue = mix(vec3(1.0, 0.84, 0.56), vec3(0.56, 0.84, 1.0), fract(seed * 7.0));
+        vec3 tint = mix(vec3(1.0), hue, 0.26 * sat(fl * 4.0));
+        vec3 gc = u_sunCol.rgb * vec3(0.90, 1.0, 1.12) * tint * e;
+        if (u_lamp.w > 0.0)
+        {
+            vec3 ll = lampLightO(pos);
+            if (ll.x > 0.00002)
+            {
+                vec3 Ld = normalize(oE(u_lamp.xyz) - pos);
+                float f2 = pow(abs(dot(nrm, normalize(V + Ld))), 60.0);
+                gc += ll * tint * (power * (0.22 + 7.0 * f2));
+            }
+        }
+        g.col = vec4(gc * k, fl);
+    }
+    return g;
+}
+vec4 glintShade(vec2 uv, vec4 shp, vec4 col)
+{
+    float d = length(vec2(max(abs(uv.x) - shp.x, 0.0), uv.y));
+    float r = shp.y;
+    float bk = smoothstep(2.5, 7.0, r) * shp.z;
+    float aa = max(1.0, r * (0.12 + 0.16 * bk));
+    float a = sstep(r, r - aa, d);
+    // lens discs: soft edge, a slightly brighter rim and a hollow-ish centre (spherical aberration)
+    a *= mix(1.0, 0.70 + 0.5 * smoothstep(0.5 * r, 0.9 * r, d), bk);
+    return vec4(col.rgb * a, 0.0);
+}
+
+#endif

@@ -1,0 +1,172 @@
+// CloudCumulus.shaderinc - one cumulus in its own upright space: x across (as seen from the mountain), y up, z away;
+// about two units wide. Made of thermals (7 lobes: a base mound, 4 bubbles with a life cycle, 2 crowns) whose skin is
+// pushed out by billows and eaten into by dry air. Port of Cold Smoke's src/13_clouds.js CLOUD_CU_SSL L243-L323.
+// Needs CloudVol.shaderinc (vol).
+//
+// The original's per-draw M.* come in one array (set by scripts/sky/Clouds.lua per tile):
+//   cu[0]  a  = (seed, height of its base, tan of half its width as seen, its elevation)
+//   cu[1]  b  = (distance, half depth, tile aspect, top)
+//   cu[2]  l  = (toward the sun in the cloud's frame xyz, silver)
+//   cu[3]  c  = (lean with the wind, the three scales of the noise)
+//   cu[4]  k  = (erosion when young, when old, diffuse share, extinction)
+//   cu[5..8]   o0..o3 = where in the noise (o3.w = the finest scale)
+//   cu[9..15]  l0..l6 = thermals (centre xyz, radius)
+//   cu[16..22] m0..m6 = (height / radius, rag (m0 only), age 0..1, weight)
+
+#ifndef SKI_CLOUDCUMULUS_SHADERINC
+#define SKI_CLOUDCUMULUS_SHADERINC
+
+#include "res://Shaders/lib/CloudVol.shaderinc"
+
+uniform vec4 cu[23];
+
+#define CU_A cu[0]
+#define CU_B cu[1]
+#define CU_L cu[2]
+#define CU_C cu[3]
+#define CU_K cu[4]
+#define CU_O0 cu[5]
+#define CU_O1 cu[6]
+#define CU_O2 cu[7]
+#define CU_O3 cu[8]
+
+// (how far inside the nearest thermal: 1 at its heart, 0 on its skin, negative outside; sums for the age of the air)
+vec3 cuLobe(vec3 p, vec4 a, vec4 b, vec3 acc)
+{
+    vec3 q = (p - a.xyz) / (a.w * vec3(1.0, b.x, 0.85));
+    float e = 1.6 * b.w - 0.6 - length(q);
+    float h = max(0.3 - abs(e - acc.x), 0.0);
+    float g = sat(e + 0.8);
+    float w = g * g;
+    return vec3(max(e, acc.x) + h * h * 0.8333, acc.y + w * b.z, acc.z + w);
+}
+
+vec2 cuCov(vec3 p)
+{
+    vec3 a = vec3(-9.0, 0.0, 1e-4);
+    for (int i = 0; i < 7; i++)
+    {
+        a = cuLobe(p, cu[9 + i], cu[16 + i], a);
+    }
+    return vec2(a.x, a.y / a.z);
+}
+
+// a torn scrap (m0.y) is drawn out along the wind: its noise is stretched across, so it tears into streaks
+vec3 cuStr(vec3 p)
+{
+    return p * vec3(1.0 - 0.65 * cu[16].y, 1.0, 1.0 - 0.4 * cu[16].y);
+}
+
+// the wind is stronger higher up: the tops lean downwind
+vec3 cuLean(vec3 p)
+{
+    return vec3(p.x - CU_C.x * (p.y - 0.5 * (CU_A.y + CU_B.w)), p.y, p.z);
+}
+
+// the stretch of a line of sight (o + d t, in the leaned space) on which one thermal can have cloud: tr widened
+// to take it in (its skin can be pushed out by 0.51 of its radius at most)
+vec2 cuHit(vec3 o, vec3 d, vec4 a, vec4 b, vec2 tr)
+{
+    vec2 r = tr;
+    float E = 1.6 * b.w - 0.09;
+    if (E > 0.0)
+    {
+        vec3 R = a.w * E * vec3(1.0, b.x, 0.85);
+        vec3 oq = (o - a.xyz) / R;
+        vec3 dq = d / R;
+        float A = dot(dq, dq);
+        float B = dot(oq, dq);
+        float D = B * B - A * (dot(oq, oq) - 1.0);
+        if (D > 0.0)
+        {
+            float s = sqrt(D);
+            r = vec2(min(tr.x, (-B - s) / A), max(tr.y, (-B + s) / A));
+        }
+    }
+    return r;
+}
+
+// young air has hard edges and is full of water; old air is thin and soft
+float cuSharp(float age) { return mix(17.0, 2.2, sqrt(age)); }
+float cuMax(float age) { return mix(1.0, 0.30, age * age); }
+
+// a flat base where the air reaches its dew point (not quite flat: a little ragged; a torn scrap: only a frayed
+// underside)
+float cuBase(float y, float n)
+{
+    float rg = cu[16].y;
+    return smoothstep(0.0, 0.045 + 0.08 * rg, y - CU_A.y - (0.07 + 0.12 * rg) * (n - 0.5) - 0.02 * rg);
+}
+
+// the cloud without its fine detail: enough for asking how much of it lies in the way of the light
+float cuDensLo(vec3 p)
+{
+    float r = 0.0;
+    if (p.y >= CU_A.y - 0.02)
+    {
+        vec3 ps = cuLean(p);
+        vec2 cv = cuCov(ps);
+        if (cv.x >= -0.4)
+        {
+            vec4 n = vol(cuStr(ps) * CU_C.y + CU_O0.xyz);
+            r = sat((cv.x + (mix(n.r, n.g, 0.35) - 0.56) * 0.75 - 0.07) * cuSharp(cv.y)) * cuMax(cv.y) * cuBase(p.y, n.a);
+        }
+    }
+    return r;
+}
+
+// (density, age). The thermals' skin is pushed out and in by billows a third their size; then the edge is eaten:
+// young air along the seams between its bubbles (cauliflower), old air and the air at the base combed into shreds
+vec2 cuDens(vec3 p)
+{
+    if (p.y < CU_A.y - 0.02)
+    {
+        return vec2(0.0);
+    }
+    vec3 ps = cuLean(p);
+    vec2 cv = cuCov(ps);
+    if (cv.x < -0.4)
+    {
+        return vec2(0.0);
+    }
+    vec4 n = vol(cuStr(ps) * CU_C.y + CU_O0.xyz);
+    // (a torn scrap: its outline is set by the soft noise more than by its bubbles)
+    float rg = cu[16].y;
+    float F = cv.x + (mix(n.r, n.g, 0.35 + 0.65 * rg) - 0.56) * (0.95 + 0.1 * rg);
+    if (F <= -0.16)
+    {
+        return vec2(0.0, cv.y);
+    }
+    vec4 a = vol(cuStr(ps) * CU_C.z + CU_O1.xyz);
+    vec4 b = vol(cuStr(ps) * CU_C.w + CU_O2.xyz);
+    float hN = sat((p.y - CU_A.y) / (CU_B.w - CU_A.y));
+    // where the air is old: thermals past their prime, the skirts near the base, and patches where dry air got in
+    float old = sat(cv.y + 0.5 * (1.0 - smoothstep(0.0, 0.2, hN)) + 0.8 * smoothstep(0.50, 0.85, a.a)
+                    + rg * (0.85 - 0.3 * sat(F * 3.0)));
+    float seam = smoothstep(0.15, 0.85, (1.0 - a.r) * 0.62 + (1.0 - b.r) * 0.38);
+    float e = mix(seam, a.g * 0.6 + b.g * 0.4, old);
+    F -= e * mix(CU_K.x, CU_K.y, old) * (1.0 - 0.75 * (1.0 - 0.2 * rg) * sat(F * 2.5));
+    // the finest scale, on the skin only. Young air: small bulges on the bulges, each crisp where the sun finds it.
+    // Old air, the underside and the scraps: the same noise drawn out along the wind and flattened (wisps)
+    if (F > -0.16 && F < 0.36 + 0.3 * rg)
+    {
+        vec3 q = ps * CU_O3.w + CU_O3.xyz;
+        float wo = sat(old + 0.7 * (1.0 - smoothstep(0.0, 0.3, hN)) + rg);
+        vec4 f4 = vol(q);
+        float w4 = 0.5;
+        if (wo > 0.04)
+        {
+            w4 = vol(vec3(q.x * 0.10, q.y * 0.55, q.z * 0.17) + vec3(0.37, 0.0, 0.61)).g;
+        }
+        F -= sat(1.0 - F / 0.36) * (1.0 - f4.b) * 0.18 * (1.0 - wo);
+        F += max(1.0 - abs(F) / (0.30 + 0.25 * rg), 0.0) * (w4 - 0.47) * (0.36 + 0.5 * rg) * wo;
+    }
+    vec2 r = vec2(0.0, old);
+    if (F > 0.0)
+    {
+        r = vec2(sat(F * cuSharp(old) * (1.0 - 0.45 * rg)) * cuMax(old) * cuBase(p.y, n.a), old);
+    }
+    return r;
+}
+
+#endif

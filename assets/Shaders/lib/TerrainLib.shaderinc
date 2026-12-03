@@ -1,0 +1,180 @@
+// TerrainLib.shaderinc - fragment helpers of the terrain shader (04_terrain.js TERRAIN_FS functions, 04b_snow.js
+// sparkSoft). Original render frame throughout. Included by Terrain.shader after its uniforms and samplers.
+// snowTex layers: 0 tSnow, 1 tSnowF, 2 tDetail (assets/Textures/Terrain, tools/gen/gen_terrain_textures.js).
+
+#ifndef SKI_TERRAIN_LIB_SHADERINC
+#define SKI_TERRAIN_LIB_SHADERINC
+
+vec4 texSnow(vec2 uv) { return texture(snowTex, vec3(uv, 0.0)); }
+vec4 texSnowF(vec2 uv) { return texture(snowTex, vec3(uv, 1.0)); }
+vec4 texDetail(vec2 uv) { return texture(snowTex, vec3(uv, 2.0)); }
+vec4 texDetailLod(vec2 uv, float lod) { return textureLod(snowTex, vec3(uv, 2.0), lod); }
+
+// tNoise (256^2, 04_terrain.js noiseData) texel for texel, from the same hash: R = hashU(2i+1) >> 24, B = hashU(2i +
+// 0x9e3779) >> 24, G / A = R / B at (x + 37, y + 17). Saves the material a sampler; bit-exact with the texture.
+vec4 noiseTexel(ivec2 p)
+{
+    ivec2 a = p & ivec2(255);
+    ivec2 b = (p + ivec2(37, 17)) & ivec2(255);
+    uint i = uint(a.y * 256 + a.x);
+    uint j = uint(b.y * 256 + b.x);
+    return vec4(float(hashU(i * 2u + 1u) >> 24u), float(hashU(j * 2u + 1u) >> 24u),
+        float(hashU(i * 2u + 10368889u) >> 24u), float(hashU(j * 2u + 10368889u) >> 24u)) * (1.0 / 255.0);
+}
+// tex(tNoise, uv) with repeat and linear filtering (the texture has no mips)
+vec4 noiseBil(vec2 uv)
+{
+    vec2 st = uv * 256.0 - 0.5;
+    vec2 i = floor(st);
+    vec2 f = st - i;
+    ivec2 p = ivec2(i);
+    return mix(mix(noiseTexel(p), noiseTexel(p + ivec2(1, 0)), f.x), mix(noiseTexel(p + ivec2(0, 1)), noiseTexel(p + ivec2(1, 1)), f.x), f.y);
+}
+
+// one glint per cell, soft and never smaller than a pixel and a half, dimmer the wider it is (Wang & Bowles 2016;
+// 04b_snow.js sparkSoft). ja / jb: world metres per pixel along screen x / y, idet = 1 / det. n: lobe sharpness
+vec4 sparkSoft(vec2 wxz, vec2 cell, vec3 N, vec3 Hh, vec2 ja, vec2 jb, float idet, float n)
+{
+    vec2 g = wxz / cell;
+    vec2 id = floor(g);
+    vec4 r = noiseTexel(ivec2(id));
+    vec2 tilt = (r.xz - 0.5) * (0.30 + 2.3 * r.y * r.y);
+    vec3 nn = normalize(N + vec3(tilt.x, 0.0, tilt.y));
+    float d = max(dot(nn, Hh), 0.0);
+    vec2 w = (g - id - 0.5 - (r.yw - 0.5) * 0.4) * cell;
+    vec2 px = vec2(w.x * jb.y - w.y * jb.x, w.y * ja.x - w.x * ja.y) * idet;
+    float s2 = mix(1.1 + 0.9 * r.w, 0.6 + 0.5 * r.w, u_sf.x);
+    float shape = exp(-dot(px, px) / s2) * (1.4 / s2);
+    vec3 tint = mix(vec3(1.0), 0.55 + 0.75 * cos(6.2832 * (r.z + vec3(0.0, 0.33, 0.67))), mix(0.45, 0.18, u_sf.x) * r.x);
+    return vec4(tint, 1.0) * (pow(d, n) * shape * (n / 380.0));
+}
+
+vec2 snowSlope(vec4 t) { vec2 q = t.xy * 2.0 - 1.0; return q * abs(q); }
+
+// the lie of the rock: Course.strata term for term (p = world xz, y = world height, each known modulo 1024 m)
+float strataAt(vec2 p, float y)
+{
+    float k = 0.0061359232;
+    float u = y / 64.0 + 0.84 * sin(k * (p.x + p.y) + 1.1 * sin(k * (p.x - p.y) + 0.7)) + 0.32 * sin(2.0 * k * p.x + 1.7 * sin(k * p.y))
+        + 0.20 * sin(3.0 * k * p.y + 1.3 * sin(k * p.x) + 1.1) + 0.09 * sin(4.0 * k * (p.x - p.y) + 2.0 * sin(k * (p.x + p.y)));
+    float ph = 2.1 * sin(k * (p.x - p.y) + 0.4) + 1.3 * sin(2.0 * k * p.y + 1.1 * sin(k * p.x));
+    return u + 0.22 * sin(1.9634954 * u + 1.7 + ph) + 0.035 * sin(5.1050881 * u + 0.6 - 0.8 * ph);
+}
+
+// how much blowing snow stands over a point of the slope (p = world xz, modulo 1024 m)
+float driftRho(vec2 p, float tm, float lod)
+{
+    float za = p.y + tm * 9.0;
+    float xm = p.x + 0.55 * sin(za * 0.39270) + 1.4 * sin(za * 0.14726 + 0.9);
+    float a = texDetailLod(vec2(xm * (152.0 / 1024.0), za * (25.0 / 1024.0)), lod).z;
+    float b = texDetailLod(vec2(xm * (456.0 / 1024.0) + 0.37, (p.y + tm * 12.5) * (19.0 / 1024.0) + 0.61), lod).z;
+    return smoothstep(0.50, 0.74, a) * smoothstep(0.44, 0.70, b) * 1.5;
+}
+
+// mip level for a 512-texel map from the texels a pixel steps along screen x and y (toward the short side)
+float footLod(vec2 a, vec2 b)
+{
+    float la = length(a);
+    float lb = length(b);
+    return max(log2(max(pow(min(la, lb), 0.65) * pow(max(la, lb), 0.35), 1e-6)), 0.0);
+}
+float ggxD(float nh, float a2) { float d = nh * nh * (a2 - 1.0) + 1.0; return a2 / (SKI_PI * d * d); }
+
+// --- where ski, boot and leg meet the snow (the first metre of the skier's own shadow, from the shapes themselves)
+float rodShade(vec3 ro, vec3 rd, vec3 a, vec3 b, float r)
+{
+    vec3 ba = b - a;
+    vec3 oa = ro - a;
+    float dba = dot(rd, ba);
+    vec3 pc = a + ba * sat((dot(oa, ba) - dot(oa, rd) * dba) / max(dot(ba, ba) - dba * dba, 1e-5));
+    float t = max(dot(pc - ro, rd), 1e-4);
+    return 1.0 - (1.0 - smoothstep(-1.0, 1.0, (length(pc - ro - rd * t) - r) / (0.004 + 0.045 * t))) * (1.0 - smoothstep(1.15, 1.5, t));
+}
+vec2 skiShade(vec3 wp, vec3 L, vec4 C, vec4 A, vec4 B)
+{
+    if (B.w <= 0.0) { return vec2(1.0); }
+    vec3 Nn = cross(B.xyz, A.xyz);
+    vec3 r = wp - C.xyz;
+    float hgt = -dot(r, Nn);
+    float dn = dot(L, Nn);
+    float t = (hgt + 0.012) / max(dn, 0.02);
+    float sh = 1.0;
+    if (dn > 0.02 && t > 0.0)
+    {
+        vec3 hp = r + L * t;
+        float e = 0.003 + 0.04 * t;
+        float ha = dot(hp, A.xyz);
+        sh = 1.0 - smoothstep(-e, e, C.w - abs(dot(hp, B.xyz))) * smoothstep(-e, e, ha + A.w) * smoothstep(-e, e, B.w - ha) * (1.0 - smoothstep(1.15, 1.5, t));
+    }
+    sh *= rodShade(wp, L, C.xyz + Nn * 0.085 - A.xyz * 0.12, C.xyz + Nn * 0.085 + A.xyz * 0.13, 0.058);
+    float a0 = dot(r, A.xyz);
+    float b0 = abs(dot(r, B.xyz));
+    float od = max(max(b0 - C.w, -a0 - A.w), a0 - B.w);
+    float occ = (1.0 - smoothstep(-0.015, 0.035, od)) * (1.0 - smoothstep(0.0, 0.07, hgt)) * (1.0 - smoothstep(0.0, 0.02, -hgt));
+    float bd = length(vec3(max(abs(a0 - 0.01) - 0.13, 0.0), max(b0 - 0.05, 0.0), max(max(0.02 + hgt, -hgt - 0.16), 0.0)));
+    return vec2(sh, (1.0 - 0.75 * occ) * (1.0 - 0.45 * sq(sat(1.0 - bd / 0.14))));
+}
+vec2 contactShade(vec3 wp, vec3 L)
+{
+    vec2 s = skiShade(wp, L, u_sa0, u_sa1, u_sa2) * skiShade(wp, L, u_sb0, u_sb1, u_sb2);
+    if (u_la0.w > 0.0) { s.x *= rodShade(wp, L, u_sa0.xyz + cross(u_sa2.xyz, u_sa1.xyz) * 0.15, u_la0.xyz, u_la0.w) * rodShade(wp, L, u_la0.xyz, u_la1.xyz, u_la1.w); }
+    if (u_lb0.w > 0.0) { s.x *= rodShade(wp, L, u_sb0.xyz + cross(u_sb2.xyz, u_sb1.xyz) * 0.15, u_lb0.xyz, u_lb0.w) * rodShade(wp, L, u_lb0.xyz, u_lb1.xyz, u_lb1.w); }
+    return s;
+}
+
+#ifdef SKI_TRACKS
+// the near track maps read through a cubic B-spline when their texels show (trackSmooth; lit: 1 baked light, 0 heights)
+vec4 trackSmooth(vec2 uv, float lit)
+{
+    vec2 st = uv * 1024.0 - 0.5;
+    vec2 i = floor(st);
+    vec2 f = st - i;
+    vec2 f2 = f * f;
+    vec2 f3 = f2 * f;
+    vec2 g = 1.0 - f;
+    vec2 w0 = g * g * g / 6.0;
+    vec2 w1 = (4.0 - 6.0 * f2 + 3.0 * f3) / 6.0;
+    vec2 w3 = f3 / 6.0;
+    vec2 g0 = w0 + w1;
+    vec2 g1 = 1.0 - g0;
+    vec2 p0 = (i - 0.5 + w1 / g0) / 1024.0;
+    vec2 p1 = (i + 1.5 + w3 / g1) / 1024.0;
+    if (lit < 0.5)
+    {
+        return (textureLod(tTrk, p0, 0.0) * g0.x + textureLod(tTrk, vec2(p1.x, p0.y), 0.0) * g1.x) * g0.y
+            + (textureLod(tTrk, vec2(p0.x, p1.y), 0.0) * g0.x + textureLod(tTrk, p1, 0.0) * g1.x) * g1.y;
+    }
+    return (textureLod(tTrkL, p0, 0.0) * g0.x + textureLod(tTrkL, vec2(p1.x, p0.y), 0.0) * g1.x) * g0.y
+        + (textureLod(tTrkL, vec2(p0.x, p1.y), 0.0) * g0.x + textureLod(tTrkL, p1, 0.0) * g1.x) * g1.y;
+}
+#endif
+
+// Red Rock Crest (u_alp.x > 1.5): wall-space sandstone micro-relief: (height m, crevice ao, ledge top)
+vec3 rrRockEval(vec3 p, float dist)
+{
+    float u1 = p.x * 0.866 + p.z * 0.500;
+    float u2 = p.z * 0.866 - p.x * 0.500;
+    float macroN = texDetail(vec2(u1 / 52.0 + 0.13, p.y / 28.0)).z;
+    float wyW = p.y + (macroN - 0.5) * 3.2;
+    float bedP = wyW / 3.8;
+    float bedId = floor(bedP);
+    float bedF = bedP - bedId;
+    float bedStep = smoothstep(0.0, 0.18, bedF) * (1.0 - 0.35 * smoothstep(0.76, 1.0, bedF));
+    float bedDepth = 0.55 + 0.45 * fract(sin(bedId * 19.31 + 2.7) * 43758.5453);
+    float jShift = fract(sin(bedId * 73.17 + 1.1) * 43758.5453) * 0.65;
+    float j1 = abs(fract((u1 + u2 * 0.35) / 11.5 + jShift + (macroN - 0.5) * 0.16) - 0.5) * 2.0;
+    float j2 = abs(fract((u2 - u1 * 0.35) / 6.2 - jShift * 0.7) - 0.5) * 2.0;
+    float vJoint = smoothstep(0.02, 0.16, j1) * (0.62 + 0.38 * smoothstep(0.02, 0.14, j2));
+    float cA = texDetail(vec2(u1 / 9.0 + 0.37, wyW / 7.5 + 0.19)).z;
+    float cB = texDetail(vec2(u2 / 4.2 + 0.61, wyW / 3.6 + 0.53)).z;
+    float ridgeA = 1.0 - abs(cA * 2.0 - 1.0);
+    float ridgeB = 1.0 - abs(cB * 2.0 - 1.0);
+    float nearF = 1.0 - smoothstep(10.0, 95.0, dist);
+    float grit = texSnowF(vec2(u1 / 1.8 + 0.17, wyW / 1.4 + 0.41)).z;
+    float h = (bedStep * 0.95 * bedDepth + ridgeA * 0.58 + ridgeB * 0.28 + (grit - 0.5) * 0.14 * nearF) * (0.28 + 0.72 * vJoint);
+    float crevAO = sat((0.32 + 0.68 * smoothstep(0.0, 0.20, bedF)) * (0.26 + 0.74 * vJoint) * (0.65 + 0.35 * ridgeA));
+    float ledgeTop = smoothstep(0.76, 0.94, bedF) * smoothstep(0.35, 0.65, bedDepth);
+    return vec3(h, crevAO, ledgeTop);
+}
+
+#endif

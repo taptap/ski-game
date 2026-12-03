@@ -1,0 +1,107 @@
+// PostFx.shaderinc - helpers shared by the full-screen post / lens quads of the Cold Smoke port (scripts/fx/PostFx.lua,
+// scripts/fx/Lens.lua; original src/09_post.js). Include AFTER Globals.shaderinc and Common.shaderinc, and after the
+// shader has declared `uniform highp sampler2D depth_tex : hint_depth_texture;` (the helpers read it by name).
+//
+// Depth: the scene depth on unit 1 is SceneDepthCopy (R32F copy of the hardware depth, assets/RenderPaths/SkiForward.xml).
+// The hardware depth is d = A + B / z with z the view-axis distance and (A, B) = (PROJECTION_MATRIX[2][2],
+// PROJECTION_MATRIX[3][2]) on [0, 1]-depth backends (D3D11 / Metal / Vulkan; reverse-Z by default: sky d = 0, z = far).
+// The quads pass (A, B) from vertex() to fragment() in a varying (built-ins are not visible inside helpers).
+// TODO(port): GL / GLES store 0.5 * ndc.z + 0.5; check zFromDepth there before shipping on those backends.
+//
+// Rays: the original's screenRay(ndc) * z = the point at view depth z (camera forward component 1). Engine view space
+// looks along +z; the basis vectors come from INV_VIEW_MATRIX in fragment() and are passed in (verify-sky.md).
+
+#ifndef SKI_POSTFX_SHADERINC
+#define SKI_POSTFX_SHADERINC
+
+// view-axis distance (m) from a hardware depth value; pz = (A, B)
+float zFromDepth(float d, vec2 pz)
+{
+    float q = d - pz.x;
+    return abs(q) > 1e-12 ? pz.y / q : 1e9;
+}
+
+// hardware depth at a uv (top-left origin), nearest texel, clamped to the picture (the original's texFetchD)
+float depthAt(vec2 uv, vec2 res)
+{
+    vec2 p = clamp(floor(uv * res), vec2(0.0), res - vec2(1.0));
+    return texelFetch(depth_tex, ivec2(p), 0).r;
+}
+
+// open sky at this depth: further than 0.98 of the far plane (any depth convention), or behind the projection
+bool isSky(float d, vec2 pz)
+{
+    float z = zFromDepth(d, pz);
+    return z <= 0.0 || z > 0.98 * u_camBasis.w;
+}
+
+// the original's screenRay(ndc): engine-space direction through uv with camera-forward component 1.
+// cR / cU / cF: camera right / up / forward (engine space)
+vec3 screenRayUv(vec2 uv, vec3 cR, vec3 cU, vec3 cF)
+{
+    vec2 n = uvToNdc(uv);
+    return cF + cR * (n.x * u_camBasis.x * u_camBasis.y) + cU * (n.y * u_camBasis.x);
+}
+
+// ---------------------------------------------------------------- the sun's visibility (09_post.js sunVis, L74-94)
+// x: how much of the disc reaches the lens (16 golden-angle taps of r 0.007 uv; a sun outside the frame is judged by the
+// nearest edge), y: the share of open sky in a 24-tap disc of r 0.075 round it (what makes beams). Not yet multiplied by
+// the spray / cumulus terms or u_sunScr.z. Meant for vertex() (4 calls per quad) - 40 depth reads. Only the fallback
+// when fx/Lens.lua's eased 1x1 visibility is off (Lens.EASED = false); callers pass u_res.xy as the depth size.
+// TODO(port): with renderer:SetMaxRenderShortSide (render scale < 1) u_res is the window, not the depth texture: pass
+// the scene size (or use textureSize) if this fallback is ever used with a scaled render.
+vec2 sunVisTaps(vec2 pz, vec2 res)
+{
+    vec2 c = u_sunScr.xy;
+    float asp = u_camBasis.y;
+    float s = 0.0;
+    for (int i = 0; i < 16; i++)
+    {
+        float a = float(i) * 2.39996;
+        float r = sqrt((float(i) + 0.5) / 16.0) * 0.007;
+        vec2 q = c + vec2(cos(a) / asp, sin(a)) * r;
+        if (isSky(depthAt(q, res), pz)) { s += 1.0; }
+    }
+    float vis = s / 16.0;
+    float e = min(min(c.x, 1.0 - c.x), min(c.y, 1.0 - c.y));
+    vis *= smoothstep(-0.22, 0.03, e);
+    float w = 0.0;
+    for (int i = 0; i < 24; i++)
+    {
+        float a = float(i) * 2.39996;
+        float r = sqrt((float(i) + 0.5) / 24.0) * 0.075;
+        vec2 q = c + vec2(cos(a) / asp, sin(a)) * r;
+        if (q.x > 0.0 && q.x < 1.0 && q.y > 0.0 && q.y < 1.0)
+        {
+            if (isSky(depthAt(q, res), pz)) { w += 1.0; }
+        }
+        else { w += 1.0; }
+    }
+    return vec2(vis, w / 24.0);
+}
+
+// ---------------------------------------------------------------- film curve (02_shaderlib.js filmCurve, Uchimura)
+// Used only to carry what the original adds AFTER its curve (the ghosts) back into scene-linear light.
+float filmCurve1(float x)
+{
+    float P = 1.0; float a = 1.0; float m = 0.22; float l = 0.42; float c = 1.38;
+    float l0 = (P - m) * l / a; float S0 = m + l0; float S1 = m + a * l0; float C2 = a * P / (P - S1);
+    float t = sat(x / m); float w0 = 1.0 - t * t * (3.0 - 2.0 * t); float w2 = step(S0, x); float w1 = 1.0 - w0 - w2;
+    return m * pow(max(x, 0.0) / m, c) * w0 + (m + a * (x - m)) * w1 + (P - (P - S1) * exp(-C2 / P * (x - S0))) * w2;
+}
+// x' >= x with filmCurve1(x') = filmCurve1(x) + dy (monotone curve; a few secant steps)
+float filmAdd1(float x, float dy)
+{
+    float y = min(filmCurve1(x) + dy, 0.995);
+    float lo = max(x, 0.0);
+    float hi = lo + dy * 4.0 + 0.02;
+    for (int i = 0; i < 2; i++) { if (filmCurve1(hi) < y) { hi = hi * 2.0 + 0.1; } }
+    for (int i = 0; i < 12; i++)
+    {
+        float mid = 0.5 * (lo + hi);
+        if (filmCurve1(mid) < y) { lo = mid; } else { hi = mid; }
+    }
+    return 0.5 * (lo + hi);
+}
+
+#endif

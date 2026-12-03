@@ -1,0 +1,249 @@
+// AirLib.shaderinc - shared helpers of the snow in the air (scripts/fx/Air.lua, Wind.lua, Shafts.lua).
+// Port of Cold Smoke's src/10_spray.js GLINT_SSL (glintQuad / glintShade), src/02_shaderlib.js SL.tnoise and
+// src/11b_wind.js WIND_SSL (gustN / gustAt / windLight), plus the terrain "station" lookup of 15_shafts.js.
+// Include with:  #include "res://Shaders/BLGL/Air/AirLib.shaderinc"   (it includes SceneAtmo.shaderinc)
+//
+// Frames: the original computes in its render frame (x right, y up, downhill -z, minus the floating origin). The
+// engine frame is the same with z negated, so oE() converts either way. Positions handed to the helpers below are
+// ENGINE space unless the name says otherwise.
+//
+// Stage built-ins are not visible inside helpers: vertex() passes PROJECTION_MATRIX * VIEW_MATRIX (vp),
+// PROJECTION_MATRIX * u_prevView (pvp), CAMERA_POSITION_WORLD (cam) and the camera's forward axis (fwd,
+// INV_VIEW_MATRIX[2].xyz) in an AirCam.
+//
+// Samplers (declared here, bound by the Lua modules): air_ns = the terrain's NS atlas (horizon / ground height,
+// Terrain.sunBinding(3)), air_noise = the original's tNoise (Textures/Terrain/Noise.png). sky_lut comes from
+// SceneAtmo. Unused samplers are dropped by the compiler.
+//
+// Sun visibility: the original reads its own 62 m sun shadow map (shadowFast). Here airSunVis() = the sun depth map of
+// render/SunDepth.lua (lib/SkiShadow.shaderinc: trees, the skier, animals, gates, the near terrain inside its box),
+// 1 outside the box as shadowFast. mountainVis() (the mountain's horizon toward the sun, the shaft's own test) is
+// kept for callers that want it; airSunVis no longer multiplies it in.
+
+#ifndef SKI_AIRLIB_SHADERINC
+#define SKI_AIRLIB_SHADERINC
+
+#include "res://Shaders/lib/SceneAtmo.shaderinc"
+#include "res://Shaders/lib/SkiShadow.shaderinc"
+
+// the terrain NS atlas and where level 3's S tile sits: u_st = (column, row, HREF_SLOPE, on 0/1);
+// u_sb = Terrain.sunBinding(3).xf = (1 / (cell * 256), x offset, z offset, HREF * oz - oy)
+uniform sampler2D air_ns : filter_nearest, repeat_disable;
+uniform vec4 u_st;
+uniform vec4 u_sb;
+// the original's 256^2 white noise (G = R shifted by (37, 17))
+uniform sampler2D air_noise : filter_linear, repeat_enable;
+
+struct AirCam
+{
+    mat4 vp;
+    mat4 pvp;
+    vec3 pos;
+    vec3 fwd;
+};
+
+vec3 oE(vec3 p) { return vec3(p.x, p.y, -p.z); }
+
+// ---------------------------------------------------------------- texture value noise (SL.tnoise)
+
+float tnoise3(vec3 p)
+{
+    vec3 i = floor(p);
+    vec3 f = p - i;
+    f = f * f * (3.0 - 2.0 * f);
+    vec2 uv = (i.xy + vec2(37.0, 17.0) * i.z) + f.xy;
+    vec2 rg = textureLod(air_noise, (uv + 0.5) / 256.0, 0.0).rg;
+    return mix(rg.x, rg.y, f.z);
+}
+
+// ---------------------------------------------------------------- the terrain under a point (15_shafts.js station)
+
+vec4 airNsTexel(ivec2 t)
+{
+    return texelFetch(air_ns, ivec2(int(u_st.x), int(u_st.y)) + (t & ivec2(255)), 0);
+}
+
+// (ground height y, tangent of the mountain's horizon toward the sun, 1 / distance to that crest) under an
+// ENGINE-space point, bilinear over the toroidal 256^2 tile as the original's repeat-sampled texture
+vec3 station(vec3 pE)
+{
+    if (u_st.w < 0.5)
+    {
+        return vec3(pE.y - 2.0, -10.0, 0.0);      // no terrain bound yet: ground 2 m below, no mountain in the way
+    }
+    vec2 xz = vec2(pE.x, -pE.z);                  // original render frame
+    vec2 st = (xz * u_sb.x + u_sb.yz) * 256.0 - 0.5;
+    vec2 i = floor(st);
+    vec2 f = st - i;
+    ivec2 p = ivec2(i);
+    vec4 s = mix(mix(airNsTexel(p), airNsTexel(p + ivec2(1, 0)), f.x),
+                 mix(airNsTexel(p + ivec2(0, 1)), airNsTexel(p + ivec2(1, 1)), f.x), f.y);
+    return vec3(s.z + u_st.z * xz.y + u_sb.w, s.x, s.y);
+}
+
+// the mountain's shadow at a point (1 = the sun's disc is above the crest toward it)
+float mountainVis(vec3 pE)
+{
+    float r = 0.0;
+    if (u_st.w > 0.5)
+    {
+        vec3 g = station(pE);
+        float tanE = u_sunDir.y / max(length(u_sunDir.xz), 1e-3);
+        float hgt = max(pE.y - g.x, 0.0);
+        r = smoothstep(-0.010, 0.022, tanE - g.y + hgt * g.z);
+    }
+    else
+    {
+        r = 1.0;
+    }
+    return r;
+}
+
+// the sun's share at a point in the air: the original's shadowFast(p, bias) (like shadowFast it does not include the
+// cloud shadows). bias in the original's units: 0.0015 for the dust, flakes and glints, 0.002 windLight.
+// (No mountainVis here: the original's snow in the air knows only its 62 m sun box - the mountain's own shadow comes
+// in through the terrain levels drawn into that box - and is in full sun outside it. The horizon test was the
+// stand-in from before SunDepth; kept, it put the far crest smoke, which streams over the lee of its ridge, in shadow:
+// grey streaks over the sunlit cloud sea and the spur, docs/port/verify-atmo-fix.md.)
+float airSunVisB(vec3 pE, float bias)
+{
+    return sunShadowE(pE, bias);
+}
+float airSunVis(vec3 pE)
+{
+    return airSunVisB(pE, 0.0015);
+}
+
+// ---------------------------------------------------------------- crystals as points of light (GLINT_SSL)
+// TODO(port): the spray port (fx/Spray, Grains) needs the same glintQuad / glintShade: share one copy with it.
+
+struct GlintV
+{
+    vec4 clip;
+    vec2 uv;
+    vec4 shp;
+    vec4 col;
+};
+
+GlintV glintCull()
+{
+    GlintV g;
+    g.clip = vec4(2.0, 2.0, 2.0, 1.0);            // outside the clip volume: the quad is dropped
+    g.uv = vec2(0.0);
+    g.shp = vec4(0.0);
+    g.col = vec4(0.0);
+    return g;
+}
+
+// corner: quad corner (-1..1). pos / vel: engine-space position and velocity. seed 0..1. power: light of the crystal.
+// vis: sun visibility. The original's per-crystal scene-depth cull is the hardware depth test here (the quad is drawn
+// at the crystal's own depth).
+GlintV glintQuad(vec2 corner, vec3 pos, vec3 vel, float seed, float power, float vis, float rmin0, float shutK, AirCam C)
+{
+    GlintV g = glintCull();
+    vec3 rel = pos - C.pos;
+    float zv = dot(rel, C.fwd);
+    vec4 cp = C.vp * vec4(pos, 1.0);
+    vec2 ndc = cp.xy / max(cp.w, 1e-4);
+    if (zv >= 0.12 && power > 0.0 && abs(ndc.x) <= 1.25 && abs(ndc.y) <= 1.25)
+    {
+        // where it was one shutter ago -> streak
+        vec4 pp = C.pvp * vec4(pos - vel * u_misc.z, 1.0);
+        vec2 mv = vec2(0.0);
+        if (pp.w > 0.05)
+        {
+            mv = (ndc - pp.xy / pp.w) * vec2(0.5, -0.5) * u_res.xy * (u_dof.w * shutK / max(u_misc.z, 0.004));
+        }
+        float ml = length(mv);
+        vec2 ax = vec2(1.0, 0.0);
+        if (ml > 0.25) { ax = mv / ml; }
+        // circle of confusion (px): sharp at the skier, soft discs close to the lens
+        float sc = u_res.y / 1170.0;
+        float coc = min(u_dof.y * abs(1.0 / u_dof.x - 1.0 / zv), u_dof.z) * sc;
+        float rmin = max(0.62 * sc, rmin0);
+        float rad = sqrt(coc * coc + rmin * rmin);
+        // a sharp crystal streaks with the shutter; one blurred into a lens disc is already smeared
+        ml = min(ml, 0.16 * u_res.y) * mix(min(1.0, 2.2 * sc / rad), 1.0, sat(shutK - 1.0));
+        float hl = ml * 0.5;
+        vec2 ext = vec2(hl + rad + 1.0, rad + 1.0);
+        vec2 lp = corner * ext;
+        vec2 opx = ax * lp.x + vec2(-ax.y, ax.x) * lp.y;
+        g.clip = vec4((ndc + opx * vec2(2.0, -2.0) * u_res.zw) * cp.w, cp.z, cp.w);
+        g.uv = lp;
+        g.shp = vec4(hl, rad, coc / max(rad, 0.01), zv);
+        // light: a tumbling plate, mostly a faint forward-scattered spark, now and then a mirror flash of the sun
+        vec3 V = -rel / max(length(rel), 1e-3);
+        vec3 L = u_sunDir.xyz;
+        vec3 Hh = normalize(V + L);
+        float tm = u_time.x;
+        float a1 = seed * 311.7 + tm * (2.2 + 5.0 * fract(seed * 17.31));
+        float a2 = seed * 127.1 + tm * (1.7 + 4.0 * fract(seed * 43.77));
+        vec3 nrm = vec3(sin(a1) * cos(a2), cos(a1), sin(a1) * sin(a2));
+        float fl = pow(abs(dot(nrm, Hh)), 90.0);
+        float ci = sat(dot(Hh, L));
+        float fres = 0.04 + 0.96 * pow(1.0 - ci, 5.0);
+        float mu = dot(-V, L);
+        float fwd = 0.5 * hg(mu, 0.84) + 0.5 * hg(mu, 0.3);
+        float e = power * vis * (fwd * 1.5 + fl * (0.5 + 13.0 * fres));
+        // the same light over the blurred / streaked footprint; big lens discs keep a floor
+        float area = 3.14159 * rad * rad + 4.0 * rad * hl;
+        float k = (3.14159 * 0.85 * 0.85 * sc * sc) / pow(area, 0.78);
+        // faint prismatic tint on the flashes
+        vec3 hue = mix(vec3(1.0, 0.84, 0.56), vec3(0.56, 0.84, 1.0), fract(seed * 7.0));
+        vec3 tint = mix(vec3(1.0), hue, 0.26 * sat(fl * 4.0));
+        vec3 gc = u_sunCol.rgb * vec3(0.90, 1.0, 1.12) * tint * e;
+        // in the beam of the headlamp the same crystal flashes back at the lamp
+        if (u_lamp.w > 0.0)
+        {
+            vec3 ll = lampLight(pos);
+            if (ll.x > 0.00002)
+            {
+                vec3 Ld = normalize(u_lamp.xyz - pos);
+                float f2 = pow(abs(dot(nrm, normalize(V + Ld))), 60.0);
+                gc += ll * tint * (power * (0.22 + 7.0 * f2));
+            }
+        }
+        g.col = vec4(gc * k, fl);
+    }
+    return g;
+}
+
+vec4 glintShade(vec2 uv, vec4 shp, vec4 col)
+{
+    float d = length(vec2(max(abs(uv.x) - shp.x, 0.0), uv.y));
+    float r = shp.y;
+    float bk = smoothstep(2.5, 7.0, r) * shp.z;
+    float aa = max(1.0, r * (0.12 + 0.16 * bk));
+    float a = sstep(r, r - aa, d);
+    // lens discs: soft edge, a slightly brighter rim and a hollow-ish centre, once clearly out of focus
+    a *= mix(1.0, 0.70 + 0.5 * smoothstep(0.5 * r, 0.9 * r, d), bk);
+    return vec4(col.rgb * a, 0.0);
+}
+
+// ---------------------------------------------------------------- the gust fronts (WIND_SSL)
+// vnoise1(x, 7) of 00_util.js: hashU with seed 1887086086 = imul(hashU(7), 0x9e3779b1)
+
+float gustN(float x)
+{
+    float i = floor(x);
+    float f = x - i;
+    float u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    float a = float(hashU(uint(int(i)) + 1887086086u)) * 2.3283064e-10;
+    float b = float(hashU(uint(int(i) + 1) + 1887086086u)) * 2.3283064e-10;
+    return mix(a, b, u) * 2.0 - 1.0;
+}
+
+// 0..1, as the flags have it: t game time, key = (world x, z) . wind direction * 0.06 (original frame)
+float gustAt(float t, float key) { return 0.5 + 0.5 * gustN(t * 0.31 - key); }
+
+// wind-blown snow is fine dust: it glows against the light, is a soft white side-lit and grey-blue in shade
+// (fw: how much of it is the forward glow). pos / V engine space.
+vec3 windLight(vec3 pos, vec3 V, float fw)
+{
+    float mu = dot(-V, u_sunDir.xyz);
+    float vis = airSunVisB(pos, 0.002) * cloudShade(pos);
+    return u_sunCol.rgb * (vis * (0.50 + fw * (2.4 * hg(mu, 0.75) + 0.6 * hg(mu, 0.25)))) + u_ambSky.rgb * 0.9
+         + u_ambGnd.rgb * 0.35 + lampLight(pos) * 1.6;
+}
+
+#endif

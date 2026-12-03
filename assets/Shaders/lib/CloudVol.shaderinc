@@ -1,0 +1,38 @@
+// CloudVol.shaderinc - the clouds' tiling 64^3 noise volume (assets/Textures/Sky/CloudVol.png, 8 x 8 slices of 66^2
+// with a one-texel rim, R billows / G soft / B fine billows / A very low) and the droplets' phase function.
+// Port of Cold Smoke's src/13_clouds.js CLOUD_VOL_SSL L233-L242. Used by the cumulus and cloud-sea key bakes.
+// Lua binds the texture to `cloud_vol` (scripts/sky/Clouds.lua): linear, clamped, sampled at mip 0 only.
+
+#ifndef SKI_CLOUDVOL_SHADERINC
+#define SKI_CLOUDVOL_SHADERINC
+
+#include "res://Shaders/lib/Common.shaderinc"
+
+uniform sampler2D cloud_vol : filter_linear, repeat_disable;
+
+// the corner (texels) of slice z's 64^2 interior in the 528^2 atlas
+vec2 volT(float z)
+{
+    float zz = z - 64.0 * floor(z / 64.0);
+    float ty = floor(zz / 8.0);
+    return vec2(zz - ty * 8.0, ty) * 66.0 + 1.0;
+}
+
+// the volume at p (repeats every 1 in each axis): bilinear in each slice, linear between slices
+vec4 vol(vec3 p)
+{
+    vec3 q = fract(p) * 64.0;
+    float zf = q.z - 0.5;
+    float z0 = floor(zf);
+    float fz = zf - z0;
+    return mix(textureLod(cloud_vol, (volT(z0) + q.xy) / 528.0, 0.0),
+               textureLod(cloud_vol, (volT(z0 + 1.0) + q.xy) / 528.0, 0.0), fz);
+}
+
+// droplets throw most of the light on ahead and a little straight back
+float cloudPhase(float c, float g)
+{
+    return mix(hg(c, -0.3), hg(c, g), 0.8);
+}
+
+#endif

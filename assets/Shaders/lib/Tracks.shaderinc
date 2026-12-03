@@ -1,0 +1,64 @@
+// Tracks.shaderinc - what the ski-track kernels share (port of Cold Smoke 17_tracks.js TRACK_SSL: trackQuad).
+// Included by TrackStampCS.shader and TrackBakeCS.shader. Lua side: scripts/terrain/Tracks.lua.
+//
+// The original draws every step record as an instanced quad (two triangles laid over all the ski covered in one step,
+// plus margins, in the ski's own frame) into a 1024 x 1024 toroidal map, and once more on the far side of the tile
+// where the quad crosses its edge. Here one compute thread per texel asks each record whether its quad covers the
+// texel: the texel's offset from the record is taken the short way round the tile, which is what the copies did.
+//
+// Records: 5 vec4 each in u_rec (the original's 20 floats, a0..a4):
+//   a0 = where the point under the boot lies in the near and the far tile (fract(x / span), fract(z / span))
+//   a1 = the ski's axis (world xz, not normalised) and the stretch it came this step (world xz)
+//   a2 = c, a3 = d, a4 = e: see TrackStampCS.shader (deposits: c = kind, size, seed, 1; e.xy = margins)
+
+#ifndef SKI_TRACKS_SHADERINC
+#define SKI_TRACKS_SHADERINC
+
+#define TRK_N 1024
+#define TRK_MAXR 48
+
+uniform vec4 u_p;      // the original's M.p: x 1 / span, y span / N (a texel in metres), z (unused), w map (0 near, 1 far)
+uniform vec4 u_s;      // M.s: xy the sun's bearing on the map (sin az, -cos az), z its height above the slope
+uniform vec4 u_ski;    // x SKI_HW, y SKI_TAIL, z SKI_TIP (skis 0.057 / 0.80 / 0.92, board 0.13 / 0.58 / 0.60)
+uniform vec4 u_box;    // xy first texel of the box worked on (0..N-1), zw its size in texels
+uniform vec4 u_cnt;    // x ski records, y deposits after them in u_rec, z walls pass on, w cuts pass on
+uniform vec4 u_rec[240];
+
+vec4 trkRec(int i, int k) { return u_rec[i * 5 + k]; }
+
+// the texel this thread works on (wrapped into the tile) and its uv
+ivec2 trkTexel(uvec3 gid) { return (ivec2(u_box.xy) + ivec2(gid.xy)) & ivec2(TRK_N - 1); }
+
+struct TrkQ
+{
+    vec4 q;        // xy: the texel in the ski's frame (m to its right, m toward its tip), zw: the stretch it came
+    vec4 w;        // xy: uv on the map (unwrapped near the record), zw: the same in metres
+    bool inside;   // the record's quad covers the texel
+};
+
+// trackQuad (17_tracks.js) seen from the texel at uv uvt: mU, mV the margins across and along, sunReach how far
+// down-sun of the stamp the quad reaches (the bake: as far as a shadow of it can fall)
+TrkQ trackQuadAt(vec4 a0, vec4 a1, float mU, float mV, float sunReach, vec2 uvt)
+{
+    TrkQ t;
+    vec2 ax = a1.xy;
+    float al = max(length(ax), 1e-3);
+    vec2 rt = vec2(-ax.y, ax.x) / al;
+    vec2 dl = vec2(dot(a1.zw, rt), dot(a1.zw, ax) / (al * al));
+    vec2 sn = vec2(dot(u_s.xy, rt), dot(u_s.xy, ax) / (al * al)) * sunReach;
+    float u0 = -u_ski.x - max(dl.x, 0.0) - mU - max(sn.x, 0.0);
+    float u1 = u_ski.x - min(dl.x, 0.0) + mU - min(sn.x, 0.0);
+    float v0 = -u_ski.y - max(dl.y, 0.0) - mV - max(sn.y, 0.0);
+    float v1 = u_ski.z - min(dl.y, 0.0) + mV - min(sn.y, 0.0);
+    vec2 f = mix(a0.xy, a0.zw, u_p.w);
+    vec2 d = fract(uvt - f + 0.5) - 0.5;
+    vec2 m = d / u_p.x;
+    vec2 p = vec2(dot(m, rt), dot(m, ax) / (al * al));
+    t.inside = p.x >= u0 && p.x <= u1 && p.y >= v0 && p.y <= v1;
+    vec2 uv = f + d;
+    t.q = vec4(p, dl);
+    t.w = vec4(uv, uv / u_p.x);
+    return t;
+}
+
+#endif

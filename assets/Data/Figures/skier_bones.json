@@ -1,0 +1,1058 @@
+{
+ "about": "Skier.mdl skeleton. Baked by tools/bake/bake_skier.js from cold-smoke-src 08_skier.js + 08k_tripo.js (body c, prop b = PROPB).",
+ "coords": "bindPos/bindRot: engine coordinates (x right, y up, +z forward, left-handed) = original (x, y, -z); matrices S*M*S, S = diag(1,1,-1). bindRot is [w, x, y, z]. bindJoints/bindF/seatC: original coordinates (bindF column-major, as 00_util.js m4).",
+ "driving": "All bones are children of root, so a bone node's local transform is its model-space transform. Per frame: node = S*(Mskin*Bind)*S, where Mskin is the original skinMats() matrix of that bone. For a frame bone that is S*F*S (F = solve() frame; chest breathing = node scale (1+0.018br, 1, 1+0.035br)). For a helper bone (Bind = translation to its pivot) node position = S*(pivot now), node rotation = S-conjugate of half()'s quaternion of the two skin rotations qa = q(Fa)*conj(q(BindA)), qb likewise (t null = halfway; tail t = 1.4, then the hem turn). S-conjugate of a quaternion (w, x, y, z) = (w, -x, -y, z); of a point (x, y, z) = (x, y, -z).",
+ "vertex": "Skier.mdl: one vertex buffer, 72 bytes: POSITION float3, NORMAL float3, COLOR ubyte4 norm (r = g = b = the original AO attribute, a = 1; material id 15 is implied), TEXCOORD0 float2 (the original u, v unchanged), TANGENT float4 (engine Tangent.cpp algorithm on the flipped mesh; normal map is OpenGL-style, no green flip needed), BLENDWEIGHTS float4, BLENDINDICES ubyte4 (engine bone index = original + 1; <= 3 used). 16-bit indices, one geometry, no bone mapping (global skinning). SkiBinding.mdl / BoardBinding.mdl: POSITION + NORMAL only, no skeleton, in the foot bone's engine frame (attach as a child of footL/footR with identity transform).",
+ "count": 29,
+ "bones": [
+  {
+   "index": 0,
+   "name": "root",
+   "kind": "root"
+  },
+  {
+   "index": 1,
+   "name": "pelvis",
+   "orig": 0,
+   "kind": "frame",
+   "bindPos": [
+    0,
+    0.977341,
+    0.010329
+   ],
+   "bindRot": [
+    0.993492,
+    0.113902,
+    0,
+    0
+   ],
+   "skinned": true
+  },
+  {
+   "index": 2,
+   "name": "spine",
+   "orig": 1,
+   "kind": "frame",
+   "bindPos": [
+    0,
+    0.977341,
+    0.010329
+   ],
+   "bindRot": [
+    0.974053,
+    0.226322,
+    0,
+    0
+   ],
+   "skinned": true
+  },
+  {
+   "index": 3,
+   "name": "chest",
+   "orig": 2,
+   "kind": "frame",
+   "bindPos": [
+    0,
+    1.219681,
+    0.129371
+   ],
+   "bindRot": [
+    0.957513,
+    0.28839,
+    0,
+    0
+   ],
+   "skinned": true
+  },
+  {
+   "index": 4,
+   "name": "head",
+   "orig": 3,
+   "kind": "frame",
+   "bindPos": [
+    0,
+    1.508564,
+    0.294826
+   ],
+   "bindRot": [
+    0.99937,
+    0.035493,
+    0,
+    0
+   ],
+   "skinned": true
+  },
+  {
+   "index": 5,
+   "name": "uarmL",
+   "orig": 4,
+   "kind": "frame",
+   "bindPos": [
+    -0.185,
+    1.36974,
+    0.228781
+   ],
+   "bindRot": [
+    -0.135241,
+    0.969981,
+    -0.202102,
+    -0.001236
+   ],
+   "skinned": true
+  },
+  {
+   "index": 6,
+   "name": "farmL",
+   "orig": 5,
+   "kind": "frame",
+   "bindPos": [
+    -0.302721,
+    1.105222,
+    0.150222
+   ],
+   "bindRot": [
+    0.662061,
+    0.721684,
+    -0.127681,
+    -0.156666
+   ],
+   "skinned": true
+  },
+  {
+   "index": 7,
+   "name": "handL",
+   "orig": 6,
+   "kind": "frame",
+   "bindPos": [
+    -0.296701,
+    1.081628,
+    0.409079
+   ],
+   "bindRot": [
+    0.01662,
+    0.035364,
+    0.674056,
+    0.737646
+   ],
+   "skinned": true
+  },
+  {
+   "index": 8,
+   "name": "uarmR",
+   "orig": 7,
+   "kind": "frame",
+   "bindPos": [
+    0.185,
+    1.36974,
+    0.228781
+   ],
+   "bindRot": [
+    -0.135241,
+    0.969981,
+    0.202102,
+    0.001236
+   ],
+   "skinned": true
+  },
+  {
+   "index": 9,
+   "name": "farmR",
+   "orig": 8,
+   "kind": "frame",
+   "bindPos": [
+    0.302721,
+    1.105222,
+    0.150222
+   ],
+   "bindRot": [
+    0.662061,
+    0.721684,
+    0.127681,
+    0.156666
+   ],
+   "skinned": true
+  },
+  {
+   "index": 10,
+   "name": "handR",
+   "orig": 9,
+   "kind": "frame",
+   "bindPos": [
+    0.296701,
+    1.081628,
+    0.409079
+   ],
+   "bindRot": [
+    -0.01662,
+    -0.035364,
+    0.674056,
+    0.737646
+   ],
+   "skinned": true
+  },
+  {
+   "index": 11,
+   "name": "thighL",
+   "orig": 10,
+   "kind": "frame",
+   "bindPos": [
+    -0.09,
+    0.928638,
+    -0.000988
+   ],
+   "bindRot": [
+    0.060354,
+    -0.123066,
+    0.156672,
+    0.978093
+   ],
+   "skinned": true
+  },
+  {
+   "index": 12,
+   "name": "shinL",
+   "orig": 11,
+   "kind": "frame",
+   "bindPos": [
+    -0.155,
+    0.537035,
+    0.120036
+   ],
+   "bindRot": [
+    0.020288,
+    -0.13556,
+    -0.146619,
+    0.97965
+   ],
+   "skinned": true
+  },
+  {
+   "index": 13,
+   "name": "footL",
+   "orig": 12,
+   "kind": "frame",
+   "bindPos": [
+    -0.155,
+    0,
+    0
+   ],
+   "bindRot": [
+    1,
+    0,
+    0,
+    0
+   ],
+   "skinned": true
+  },
+  {
+   "index": 14,
+   "name": "thighR",
+   "orig": 13,
+   "kind": "frame",
+   "bindPos": [
+    0.09,
+    0.928638,
+    -0.000988
+   ],
+   "bindRot": [
+    -0.060354,
+    0.123066,
+    0.156672,
+    0.978093
+   ],
+   "skinned": true
+  },
+  {
+   "index": 15,
+   "name": "shinR",
+   "orig": 14,
+   "kind": "frame",
+   "bindPos": [
+    0.155,
+    0.537035,
+    0.120036
+   ],
+   "bindRot": [
+    -0.020288,
+    0.13556,
+    -0.146619,
+    0.97965
+   ],
+   "skinned": true
+  },
+  {
+   "index": 16,
+   "name": "footR",
+   "orig": 15,
+   "kind": "frame",
+   "bindPos": [
+    0.155,
+    0,
+    0
+   ],
+   "bindRot": [
+    1,
+    0,
+    0,
+    0
+   ],
+   "skinned": true
+  },
+  {
+   "index": 17,
+   "name": "poleL",
+   "orig": 16,
+   "kind": "frame",
+   "bindPos": [
+    -0.294964,
+    1.074822,
+    0.483749
+   ],
+   "bindRot": [
+    0.960527,
+    0.275467,
+    0.006062,
+    -0.038343
+   ],
+   "skinned": false
+  },
+  {
+   "index": 18,
+   "name": "poleR",
+   "orig": 17,
+   "kind": "frame",
+   "bindPos": [
+    0.294964,
+    1.074822,
+    0.483749
+   ],
+   "bindRot": [
+    0.960527,
+    0.275467,
+    -0.006062,
+    0.038343
+   ],
+   "skinned": false
+  },
+  {
+   "index": 19,
+   "name": "kneeL",
+   "orig": 18,
+   "kind": "helper",
+   "a": "thighL",
+   "b": "shinL",
+   "pivot": "kneeL",
+   "t": null,
+   "bindPos": [
+    -0.155,
+    0.537035,
+    0.120036
+   ],
+   "bindRot": [
+    1,
+    0,
+    0,
+    0
+   ],
+   "skinned": true
+  },
+  {
+   "index": 20,
+   "name": "kneeR",
+   "orig": 19,
+   "kind": "helper",
+   "a": "thighR",
+   "b": "shinR",
+   "pivot": "kneeR",
+   "t": null,
+   "bindPos": [
+    0.155,
+    0.537035,
+    0.120036
+   ],
+   "bindRot": [
+    1,
+    0,
+    0,
+    0
+   ],
+   "skinned": true
+  },
+  {
+   "index": 21,
+   "name": "elbowL",
+   "orig": 20,
+   "kind": "helper",
+   "a": "uarmL",
+   "b": "farmL",
+   "pivot": "elbowL",
+   "t": null,
+   "bindPos": [
+    -0.302721,
+    1.105222,
+    0.150222
+   ],
+   "bindRot": [
+    1,
+    0,
+    0,
+    0
+   ],
+   "skinned": true
+  },
+  {
+   "index": 22,
+   "name": "elbowR",
+   "orig": 21,
+   "kind": "helper",
+   "a": "uarmR",
+   "b": "farmR",
+   "pivot": "elbowR",
+   "t": null,
+   "bindPos": [
+    0.302721,
+    1.105222,
+    0.150222
+   ],
+   "bindRot": [
+    1,
+    0,
+    0,
+    0
+   ],
+   "skinned": true
+  },
+  {
+   "index": 23,
+   "name": "seatL",
+   "orig": 22,
+   "kind": "helper",
+   "a": "pelvis",
+   "b": "thighL",
+   "pivot": "hipL",
+   "t": null,
+   "bindPos": [
+    -0.09,
+    0.928638,
+    -0.000988
+   ],
+   "bindRot": [
+    1,
+    0,
+    0,
+    0
+   ],
+   "skinned": true
+  },
+  {
+   "index": 24,
+   "name": "seatR",
+   "orig": 23,
+   "kind": "helper",
+   "a": "pelvis",
+   "b": "thighR",
+   "pivot": "hipR",
+   "t": null,
+   "bindPos": [
+    0.09,
+    0.928638,
+    -0.000988
+   ],
+   "bindRot": [
+    1,
+    0,
+    0,
+    0
+   ],
+   "skinned": true
+  },
+  {
+   "index": 25,
+   "name": "shL",
+   "orig": 24,
+   "kind": "helper",
+   "a": "chest",
+   "b": "uarmL",
+   "pivot": "shL",
+   "t": null,
+   "bindPos": [
+    -0.185,
+    1.36974,
+    0.228781
+   ],
+   "bindRot": [
+    1,
+    0,
+    0,
+    0
+   ],
+   "skinned": true
+  },
+  {
+   "index": 26,
+   "name": "shR",
+   "orig": 25,
+   "kind": "helper",
+   "a": "chest",
+   "b": "uarmR",
+   "pivot": "shR",
+   "t": null,
+   "bindPos": [
+    0.185,
+    1.36974,
+    0.228781
+   ],
+   "bindRot": [
+    1,
+    0,
+    0,
+    0
+   ],
+   "skinned": true
+  },
+  {
+   "index": 27,
+   "name": "neck",
+   "orig": 26,
+   "kind": "frame",
+   "bindPos": [
+    0,
+    1.428097,
+    0.26744
+   ],
+   "bindRot": [
+    0.986578,
+    0.163288,
+    0,
+    0
+   ],
+   "skinned": true
+  },
+  {
+   "index": 28,
+   "name": "tail",
+   "orig": 27,
+   "kind": "helper",
+   "a": "pelvis",
+   "b": "spine",
+   "pivot": "seatC",
+   "t": 1.4,
+   "bindPos": [
+    0,
+    0.906315,
+    -0.05956
+   ],
+   "bindRot": [
+    1,
+    0,
+    0,
+    0
+   ],
+   "skinned": false
+  }
+ ],
+ "bindJoints": {
+  "footL": [
+   -0.155,
+   0,
+   0
+  ],
+  "footR": [
+   0.155,
+   0,
+   0
+  ],
+  "ankleL": [
+   -0.155,
+   0.145,
+   0
+  ],
+  "ankleR": [
+   0.155,
+   0.145,
+   0
+  ],
+  "pelvis": [
+   0,
+   0.977341,
+   -0.010329
+  ],
+  "hipL": [
+   -0.09,
+   0.928638,
+   0.000988
+  ],
+  "hipR": [
+   0.09,
+   0.928638,
+   0.000988
+  ],
+  "kneeRawL": [
+   -0.155,
+   0.537035,
+   -0.120036
+  ],
+  "kneeL": [
+   -0.155,
+   0.537035,
+   -0.120036
+  ],
+  "kneeRawR": [
+   0.155,
+   0.537035,
+   -0.120036
+  ],
+  "kneeR": [
+   0.155,
+   0.537035,
+   -0.120036
+  ],
+  "chest": [
+   0,
+   1.219681,
+   -0.129371
+  ],
+  "neck": [
+   0,
+   1.428097,
+   -0.26744
+  ],
+  "shL": [
+   -0.185,
+   1.36974,
+   -0.228781
+  ],
+  "shR": [
+   0.185,
+   1.36974,
+   -0.228781
+  ],
+  "skull": [
+   0,
+   1.508564,
+   -0.294826
+  ],
+  "head": [
+   0,
+   1.572336,
+   -0.3144
+  ],
+  "gripL": [
+   -0.294964,
+   1.074822,
+   -0.483749
+  ],
+  "elbowL": [
+   -0.302721,
+   1.105222,
+   -0.150222
+  ],
+  "gripR": [
+   0.294964,
+   1.074822,
+   -0.483749
+  ],
+  "elbowR": [
+   0.302721,
+   1.105222,
+   -0.150222
+  ],
+  "poleDL": [
+   -0.076999,
+   -0.845296,
+   0.528721
+  ],
+  "poleDR": [
+   0.076999,
+   -0.845296,
+   0.528721
+  ],
+  "wristL": [
+   -0.296701,
+   1.081628,
+   -0.409079
+  ],
+  "wristR": [
+   0.296701,
+   1.081628,
+   -0.409079
+  ],
+  "tipL": [
+   -0.382743,
+   0.111185,
+   0.118993
+  ],
+  "tipR": [
+   0.382743,
+   0.111185,
+   0.118993
+  ]
+ },
+ "seatC": [
+  0,
+  0.906315,
+  0.05956
+ ],
+ "bindF": {
+  "pelvis": [
+   1,
+   0,
+   0,
+   0,
+   0,
+   0.974053,
+   -0.226322,
+   0,
+   0,
+   0.226322,
+   0.974053,
+   0,
+   0,
+   0.977341,
+   -0.010329,
+   1
+  ],
+  "spine": [
+   1,
+   0,
+   0,
+   0,
+   0,
+   0.897557,
+   -0.440899,
+   0,
+   0,
+   0.440899,
+   0.897557,
+   0,
+   0,
+   0.977341,
+   -0.010329,
+   1
+  ],
+  "chest": [
+   1,
+   0,
+   0,
+   0,
+   0,
+   0.833662,
+   -0.552274,
+   0,
+   0,
+   0.552274,
+   0.833662,
+   0,
+   0,
+   1.219681,
+   -0.129371,
+   1
+  ],
+  "head": [
+   1,
+   0,
+   0,
+   0,
+   0,
+   0.997481,
+   -0.07094,
+   0,
+   0,
+   0.07094,
+   0.997481,
+   0,
+   0,
+   1.508564,
+   -0.294826,
+   1
+  ],
+  "uarmL": [
+   0.918307,
+   -0.391735,
+   0.057062,
+   0,
+   -0.392404,
+   -0.88173,
+   0.261863,
+   0,
+   -0.052268,
+   -0.262862,
+   -0.963417,
+   0,
+   -0.185,
+   1.36974,
+   -0.228781,
+   1
+  ],
+  "farmL": [
+   0.918307,
+   -0.391735,
+   0.057062,
+   0,
+   0.023155,
+   -0.090745,
+   -0.995605,
+   0,
+   0.395192,
+   0.915592,
+   -0.074261,
+   0,
+   -0.302721,
+   1.105222,
+   -0.150222,
+   1
+  ],
+  "handL": [
+   -0.996946,
+   0.072194,
+   -0.029766,
+   0,
+   0.023155,
+   -0.090745,
+   -0.995605,
+   0,
+   -0.074578,
+   -0.993254,
+   0.088796,
+   0,
+   -0.296701,
+   1.081628,
+   -0.409079,
+   1
+  ],
+  "uarmR": [
+   0.918307,
+   0.391735,
+   -0.057062,
+   0,
+   0.392404,
+   -0.88173,
+   0.261863,
+   0,
+   0.052268,
+   -0.262862,
+   -0.963417,
+   0,
+   0.185,
+   1.36974,
+   -0.228781,
+   1
+  ],
+  "farmR": [
+   0.918307,
+   0.391735,
+   -0.057062,
+   0,
+   -0.023155,
+   -0.090745,
+   -0.995605,
+   0,
+   -0.395192,
+   0.915592,
+   -0.074261,
+   0,
+   0.302721,
+   1.105222,
+   -0.150222,
+   1
+  ],
+  "handR": [
+   -0.996946,
+   -0.072194,
+   0.029766,
+   0,
+   -0.023155,
+   -0.090745,
+   -0.995605,
+   0,
+   0.074578,
+   -0.993254,
+   0.088796,
+   0,
+   0.296701,
+   1.081628,
+   -0.409079,
+   1
+  ],
+  "thighL": [
+   -0.962424,
+   0.079502,
+   0.259653,
+   0,
+   -0.156627,
+   -0.943623,
+   -0.291624,
+   0,
+   0.221829,
+   -0.321334,
+   0.920617,
+   0,
+   -0.09,
+   0.928638,
+   0.000988,
+   1
+  ],
+  "shinL": [
+   -0.962424,
+   0.079502,
+   0.259653,
+   0,
+   0,
+   -0.956182,
+   0.292771,
+   0,
+   0.271551,
+   0.28177,
+   0.920253,
+   0,
+   -0.155,
+   0.537035,
+   -0.120036,
+   1
+  ],
+  "footL": [
+   1,
+   0,
+   0,
+   0,
+   0,
+   1,
+   0,
+   0,
+   0,
+   0,
+   1,
+   0,
+   -0.155,
+   0,
+   0,
+   1
+  ],
+  "thighR": [
+   -0.962424,
+   -0.079502,
+   -0.259653,
+   0,
+   0.156627,
+   -0.943623,
+   -0.291624,
+   0,
+   -0.221829,
+   -0.321334,
+   0.920617,
+   0,
+   0.09,
+   0.928638,
+   0.000988,
+   1
+  ],
+  "shinR": [
+   -0.962424,
+   -0.079502,
+   -0.259653,
+   0,
+   0,
+   -0.956182,
+   0.292771,
+   0,
+   -0.271551,
+   0.28177,
+   0.920253,
+   0,
+   0.155,
+   0.537035,
+   -0.120036,
+   1
+  ],
+  "footR": [
+   1,
+   0,
+   0,
+   0,
+   0,
+   1,
+   0,
+   0,
+   0,
+   0,
+   1,
+   0,
+   0.155,
+   0,
+   0,
+   1
+  ],
+  "poleL": [
+   0.996986,
+   -0.070319,
+   0.03277,
+   0,
+   0.076999,
+   0.845296,
+   -0.528721,
+   0,
+   0.009479,
+   0.529651,
+   0.848163,
+   0,
+   -0.294964,
+   1.074822,
+   -0.483749,
+   1
+  ],
+  "poleR": [
+   0.996986,
+   0.070319,
+   -0.03277,
+   0,
+   -0.076999,
+   0.845296,
+   -0.528721,
+   0,
+   -0.009479,
+   0.529651,
+   0.848163,
+   0,
+   0.294964,
+   1.074822,
+   -0.483749,
+   1
+  ],
+  "neck": [
+   1,
+   0,
+   0,
+   0,
+   0,
+   0.946674,
+   -0.322193,
+   0,
+   0,
+   0.322193,
+   0.946674,
+   0,
+   0,
+   1.428097,
+   -0.26744,
+   1
+  ]
+ },
+ "len": {
+  "thigh": 0.415,
+  "shin": 0.41,
+  "uarm": 0.3,
+  "farm": 0.26,
+  "grip": 0.075,
+  "hipW": 0.09,
+  "hipD": 0.05,
+  "shW": 0.185,
+  "shD": 0.07,
+  "ankle": 0.145,
+  "spine": 0.27,
+  "chest": 0.25,
+  "neck": 0.085,
+  "head": 0.065,
+  "pole": 1.14,
+  "basket": 1.05
+ }
+}

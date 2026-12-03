@@ -1,0 +1,129 @@
+// TerrainVertex.shaderinc - the terrain's vertex stage (04_terrain.js TERRAIN_SSL terrainVertex/snowLift and
+// TERRAIN_PATCH_VS patchVertex/skiPress, 04b_snow.js SNOW_VS_SSL snowCourse). Included by Terrain.shader only.
+//
+// Everything here is in the original's render frame (x right, y up, z uphill; render = world minus the floating
+// origin). The engine position is (x, y, -z). Per-level uniforms (u_lv, u_tc, u_p, u_pt, u_pk, u_atl) are set by
+// scripts/terrain/Terrain.lua as the original's setLevelUniforms (04_terrain.js:444-451).
+
+#ifndef SKI_TERRAIN_VERTEX_SHADERINC
+#define SKI_TERRAIN_VERTEX_SHADERINC
+
+struct TerrV
+{
+    vec3 wp;
+    float al;
+    float dy;
+};
+
+// the skier in the original render frame
+vec3 playerO() { return vec3(u_player.x, u_player.y, -u_player.z); }
+
+// the snow round the skier raised by the depth the skis ride at (u_pk.z; u_pk.w: the patch is in use). Not in the
+// sun's map (on = 0 in the shadow pass): what the snow shadows, it shadows at the height the physics knows
+float snowLift(vec2 xz, float on)
+{
+    float k = u_tb.w;
+    return u_pk.z * u_pk.w * on * sstep(mix(2.15, 7.5, k), mix(1.0, 3.0, k), length(xz - playerO().xz));
+}
+
+float clipFetchH(float col, ivec2 t) { return texelFetch(clipH, ivec2(int(col), 0) + (t & ivec2(255)), 0).x; }
+
+TerrV terrainVertex(vec2 ij, float on)
+{
+    TerrV t;
+    float c = u_lv.x;
+    vec2 rel = ij - vec2(64.0);
+    vec2 tcf = u_tc.xy + rel;
+    ivec2 ti = ivec2(tcf);
+    vec2 tcc = u_tc.zw + rel * u_p.z;
+    float d = max(abs(rel.x), abs(rel.y));
+    // the outer 18 cells blend toward the parent level's surface (geomorph)
+    float al = smoothstep(44.0, 62.0, d) * u_lv.w;
+    float height = clipFetchH(u_atl.x, ti);
+    if (al > 0.0)
+    {
+        vec2 c0 = floor(tcc);
+        vec2 fr = tcc - c0;
+        ivec2 i0 = ivec2(c0);
+        ivec2 i1 = i0 + ivec2(1);
+        float h00 = clipFetchH(u_atl.y, i0);
+        float h10 = clipFetchH(u_atl.y, ivec2(i1.x, i0.y));
+        float h01 = clipFetchH(u_atl.y, ivec2(i0.x, i1.y));
+        float h11 = clipFetchH(u_atl.y, i1);
+        height = mix(height, mix(mix(h00, h10, fr.x), mix(h01, h11, fr.x), fr.y), al);
+    }
+    vec2 xz = (u_lv.yz + rel) * c;
+    // where the fine patch round the skier is drawn in its place, the finest level is dropped out of sight
+    vec2 pq = xz - u_pt.zw;
+    float pit = (u_pk.w > 0.0 && u_p.y < 0.5 && min(pq.x, pq.y) > 0.1 && max(pq.x, pq.y) < 5.9) ? 1.5 : 0.0;
+    t.wp = vec3(xz.x, height + 0.36 * xz.y + u_p.x - pit * on + snowLift(xz, on), xz.y);
+    t.al = al;
+    t.dy = 0.0;
+    return t;
+}
+
+// the snow cannot stand higher than half way up the side of a ski that is in it (skiPress, TERRAIN_PATCH_VS).
+// C: the point under the boot, A: the ski's axis toward its tip (w: tail length), B: across (w: length to the tip,
+// 0 = no ski)
+float skiPress(vec3 wp, vec4 C, vec4 A, vec4 B)
+{
+    if (B.w <= 0.0) { return wp.y; }
+    vec3 Nn = cross(B.xyz, A.xyz);
+    float ny = max(Nn.y, 0.25);
+    float yp = C.y - (Nn.x * (wp.x - C.x) + Nn.z * (wp.z - C.z)) / ny;
+    vec3 r = vec3(wp.x, yp, wp.z) - C.xyz;
+    float a = dot(r, A.xyz);
+    float b = dot(r, B.xyz);
+    if (a <= -A.w - 0.02 || a >= min(B.w, u_tb.z) + 0.02 || abs(b) >= 0.12) { return wp.y; }
+    float rise = 0.125 * pow(smoothstep(0.62, 0.96, a), 1.7) + 0.015 * sq(smoothstep(0.66, 0.80, -a))
+        + 0.5 * mix(0.008, 0.020, 1.0 - smoothstep(0.25, 0.80, abs(a - 0.05)));
+    float wd = 0.049 + 0.009 * smoothstep(0.15, 0.78, -a) + 0.015 * smoothstep(0.15, 0.78, a);
+    float m = smoothstep(-0.045, 0.0, wd - abs(b)) * smoothstep(-0.02, 0.02, a + A.w) * smoothstep(-0.02, 0.02, min(B.w, u_tb.z) - a);
+    return mix(wp.y, min(wp.y, yp + rise / ny - 0.001), m * (1.0 - smoothstep(0.4, 0.8, u_tb.w)));
+}
+
+// the fine patch round the skier: the terrain's own surface, cell for cell, with the tracks pressed into it.
+// u_ptc.xy: the texel of the patch's corner in level 0; u_lv.w: one quad of the patch in cells of level 0
+TerrV patchVertex(vec2 ij, float on)
+{
+    TerrV t;
+    vec2 g = ij * u_lv.w;
+    vec2 c0 = min(floor(g), vec2(11.0));
+    vec2 f = g - c0;
+    ivec2 i0 = ivec2(c0) + ivec2(u_ptc.xy);
+    ivec2 i1 = i0 + ivec2(1);
+    float h00 = clipFetchH(u_atl.x, i0);
+    float h10 = clipFetchH(u_atl.x, ivec2(i1.x, i0.y));
+    float h01 = clipFetchH(u_atl.x, ivec2(i0.x, i1.y));
+    float h11 = clipFetchH(u_atl.x, i1);
+    // the same two triangles to a cell as the mesh this takes the place of: along the rim the two surfaces are one
+    float hb = h00 + f.x * (h10 - h00) + f.y * (h01 - h00);
+    if (f.x + f.y > 1.0) { hb = h11 + (1.0 - f.x) * (h01 - h11) + (1.0 - f.y) * (h10 - h11); }
+    vec2 xz = u_pt.zw + g * 0.5;
+    float R = 0.0;
+#ifdef SKI_TRACKS
+    // the tracks' relief, fading out toward the rim (17_tracks.js near map, mip 1..2)
+    R = textureLod(tTrk, (xz + u_origin.xz) / 12.8, 1.0 + smoothstep(0.02, 0.05, u_pk.z)).x
+        * sstep(mix(2.75, 2.95, u_tb.w), mix(2.25, 2.5, u_tb.w), length(xz - u_pk.xy)) * u_pk.w;
+#endif
+    float y0 = hb + 0.36 * xz.y + u_p.x + snowLift(xz, on);
+    float y = y0 + R;
+    y = skiPress(vec3(xz.x, y, xz.y), u_sa0, u_sa1, u_sa2);
+    y = skiPress(vec3(xz.x, y, xz.y), u_sb0, u_sb1, u_sb2);
+    t.wp = vec3(xz.x, y, xz.y);
+    t.al = 0.0;
+    t.dy = y - y0;
+    return t;
+}
+
+// the run's lie at a point, from the 16-row table (04b_snow.js SNOW_VS_SSL): (x - centre of the run, half width,
+// powder, ridge)
+vec4 snowCourse(vec3 wp)
+{
+    float t = clamp((wp.z - u_sn.x) * u_sn.y, 0.0, 15.0);
+    vec4 r = vec4(0.0);
+    for (int i = 0; i < 16; i++) { r += u_ct[i] * max(1.0 - abs(t - float(i)), 0.0); }
+    return vec4(wp.x - r.x, r.y, r.z, r.w);
+}
+
+#endif

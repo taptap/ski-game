@@ -1,0 +1,130 @@
+// SkyShow.shaderinc - the night's show in the sky shader: the aurora (src/05_sky.js AURORA_SSL L295-L314) and the
+// nebula (src/12_nebula.js NEBULA_SSL L166-L232). Which one a night shows, and how strongly, is scripts/sky/SkyShow.lua
+// (m_au, m_nu.w); the nebula's baked textures and patch of sky are set by scripts/sky/SkyRenderer.lua.
+// Needs SkyUniforms.shaderinc (m_* vec4s, `detail`). Samplers: neb_a, neb_b (+ detail, sky_lut of the sky = 4).
+// FRAME: directions in the ORIGINAL frame (as SkyUniforms.shaderinc oDir gives them).
+
+#ifndef SKI_SKYSHOW_SHADERINC
+#define SKI_SKYSHOW_SHADERINC
+
+// the aurora: one green curtain hanging across the sky with a violet glow above it. Its lower edge is a wavy line a
+// little above the horizon (b0, radians up); fine rays run up it, it is brighter in some stretches than others, and it
+// drifts (sh) and shimmers (tm)
+vec3 aurora(vec3 d, float b0, float sh, float tm)
+{
+    vec3 res = vec3(0.0);
+    float e = d.y;
+    if (e >= -0.01)
+    {
+        float a = atan(d.z, d.x) + sh;
+        float base = b0 + 0.09 * sin(a * 2.1 + 1.1) + 0.05 * sin(a * 4.9 + 0.4 + tm * 0.013)
+                   + 0.05 * (vnoise2(vec2(a * 3.0, 1.7 + tm * 0.01)) - 0.5);
+        float h = e - base;
+        if (h >= -0.04)
+        {
+            float r = fbm2(vec2(a * 46.0 + 4.0 * vnoise2(vec2(a * 5.0, 2.0 + tm * 0.02)), 0.5 + h * 1.5 + tm * 0.05));
+            float rays = 0.15 + 1.5 * pow(r, 3.0);
+            float lower = smoothstep(-0.04, 0.004, h);
+            float fall = exp(-max(h, 0.0) * 8.0);
+            float tall = exp(-max(h, 0.0) * 1.6);
+            float band = 0.25 + 0.75 * smoothstep(-0.5, 0.9, sin(a * 1.7 + 0.7)) * (0.6 + 0.8 * vnoise2(vec2(a * 2.2, 5.3)));
+            res = (vec3(0.10, 1.0, 0.42) * fall + vec3(0.62, 0.16, 0.78) * (tall - fall) * 0.6) * lower * rays * band;
+        }
+    }
+    return res;
+}
+
+// ---------------------------------------------------------------- the nebula
+// neb_a: RES^2 (1536) RGBA8 mipmapped: R glowing gas, G threads + fronts, B hue, A the young stars.
+// neb_b: 1024 x 512 RGBA8: left tile flow (RG) + light phase (B) + core (A); right tile dust (R), veil (G), arm phase (BA)
+uniform sampler2D neb_a : filter_linear_mipmap, repeat_disable;
+uniform sampler2D neb_b : filter_linear, repeat_disable;
+uniform vec4 m_nt;   // x = the size of neb_a in texels (its level 0)
+
+const float NEB_H = 0.0009766;   // half a texel of one 512 tile of neb_b
+const float NEB_A1 = 0.40;
+const float NEB_A2 = 0.10;
+
+// one field of eddies: xy = which way it carries the gas (the curl of a height field), z = the height, a slow noise
+vec3 nebEddy(vec2 uv, float lod)
+{
+    vec4 e = textureLod(detail, uv, lod);
+    return vec3(e.y - 0.5, 0.5 - e.x, e.z);
+}
+vec4 nebB(vec2 uv) { return textureLod(neb_b, vec2(clamp(uv.x, NEB_H, 1.0 - NEB_H) * 0.5, uv.y), 0.0); }
+vec4 nebC(vec2 uv) { return textureLod(neb_b, vec2(clamp(uv.x, NEB_H, 1.0 - NEB_H) * 0.5 + 0.5, uv.y), 0.0); }
+// a front of light on the move: steep on its leading side, glowing away behind
+float nebWave(float f) { return exp((f - 1.0) * 5.0) * sstep(1.0, 0.93, f); }
+
+// emitted colour (rgb) of the nebula in direction d; a = 1 inside its patch of sky
+vec4 nebula(vec3 d, float tm)
+{
+    vec4 res = vec4(0.0);
+    float z = dot(d, m_nf.xyz);
+    vec2 p = vec2(dot(d, m_nr.xyz), dot(d, m_nu.xyz)) / max(z, 1e-3) * m_nr.w;
+    if (z >= 0.3 && abs(p.x) < 1.0 && abs(p.y) < 1.0)
+    {
+        // how many texels of the big texture one pixel covers
+        float lod = max(log2(u_camBasis.x * u_res.w * m_nr.w * m_nt.x) - 0.85, 0.0);
+        // the sheet is folded on, slowly, by two fields of eddies drifting across each other; near its stars the gas
+        // holds its place
+        float k = 0.12 + 0.88 * smoothstep(0.03, 0.45, length(p - vec2(0.02, -0.04)));
+        vec3 e1 = nebEddy(p * 0.105 + vec2(0.31, 0.17) + tm * vec2(0.0029, 0.0017), 4.0);
+        vec2 q1 = p + e1.xy * (NEB_A1 * k);
+        vec3 e2 = nebEddy(q1 * 0.26 + vec2(0.71, 0.43) + tm * vec2(-0.0063, 0.0047), 4.0);
+        vec2 q = q1 + e2.xy * (NEB_A2 * k);
+        vec2 uv = vec2(q.x, -q.y) * 0.5 + 0.5;
+        // it streams along the flow: the light along each thread, not the thread (fetched once, knife-sharp); two lives
+        // of brighter and dimmer stretches half a life apart, started at different moments in different places
+        vec4 fb = nebB(uv);
+        vec2 flow = (fb.xy - 0.5) * vec2(1.0, -1.0) * 0.16;
+        float ph = fract(tm * 0.085 + e1.z * 1.7 + fb.z * 0.9);
+        float ph2 = fract(ph + 0.5);
+        vec4 a = textureLod(neb_a, uv, lod);
+        float s0 = textureLod(detail, (uv - flow * (ph - 0.5)) * 2.0 + vec2(0.13, 0.57), 3.0).x;
+        float s1 = textureLod(detail, (uv - flow * (ph2 - 0.5)) * 2.0 + vec2(0.61, 0.29), 3.0).y;
+        float strm = sat(0.5 + 3.0 * (mix(s0, s1, abs(2.0 * ph - 1.0)) - 0.5));
+        // what rides a different current: the lanes of dust, the veil, the phase of the arms
+        vec2 qc = p - e1.xy * (0.7 * NEB_A1 * k) + e2.xy * (1.5 * NEB_A2 * k);
+        vec4 c = nebC(vec2(qc.x, -qc.y) * 0.5 + 0.5);
+        // light: fronts run outward from the stars (their shape wanders, only arcs of them are lit at any time)...
+        float s = fb.z;
+        float j = (e1.z - 0.5) * 1.6 + (e2.z - 0.5) * 0.5;
+        float w1 = nebWave(fract(s * 4.0 - tm * 0.105 + j)) * smoothstep(0.40, 0.62, e2.z);
+        float w2 = nebWave(fract(s * 7.0 - tm * 0.071 - j * 1.3 + 0.4)) * sstep(0.60, 0.42, e1.z + 0.25 * e2.z);
+        // ...waves run along the arms (turn the baked pair and the wave travels)...
+        vec2 ca = c.ba * 2.0 - 1.0;
+        float ta = tm * 0.16;
+        float tb = tm * 0.27 + 1.0;
+        float arm = ca.x * cos(ta) + ca.y * sin(ta);
+        float arm2 = (ca.x * ca.x - ca.y * ca.y) * cos(tb) - 2.0 * ca.x * ca.y * sin(tb);
+        float w3 = pow(sat(arm * 0.5 + 0.5), 4.0);
+        float w4 = pow(sat(arm2 * 0.5 + 0.5), 3.0);
+        // ...and knots come up and die away where two slow noises agree
+        float knot = smoothstep(0.50, 0.66, e1.z * 0.45 + e2.z * 0.55 + 0.05 * arm);
+        float pulse = min(0.80 + 1.6 * w1 + 1.0 * w2 + 0.45 * w3 + 0.25 * w4 + 0.5 * knot, 2.8);
+        // colour: which gas glows where drifts too
+        float hue = sat(a.z + ((e1.z - 0.5) * 0.40 + 0.08 * arm) * k);
+        vec3 rose = vec3(1.00, 0.26, 0.44);
+        vec3 violet = vec3(0.46, 0.32, 1.00);
+        vec3 teal = mix(vec3(0.14, 0.95, 0.84), vec3(0.56, 0.52, 0.84), m_ns.x);
+        vec3 gold = vec3(1.00, 0.76, 0.46);
+        vec3 col = mix(rose, violet, smoothstep(0.30, 0.90, hue)) * a.x * (0.7 + 0.3 * pulse) * (0.51 + 0.08 * strm);
+        vec3 thr = mix(mix(gold, rose, 0.5), teal, smoothstep(0.30, 0.62, hue));
+        col += thr * a.y * pulse * (0.62 + 0.86 * strm);
+        col += mix(thr, violet, 0.35 * smoothstep(0.35, 0.75, hue + 0.2 * arm2)) * c.g * (0.25 + 0.5 * w3 + 0.6 * w1 + 0.3 * knot) * 0.5;
+        // the dust: dark where it lies thick, and its edge lit where it stands against the glow
+        float dl = c.r + (e2.z - 0.5) * 0.12;
+        col *= 1.0 - 0.60 * smoothstep(0.56, 0.70, dl);
+        col += mix(gold, rose, 0.35) * (exp(-sq((dl - 0.545) / 0.022)) * (a.x * 0.9 + a.y * 0.5) * (0.5 + 0.5 * pulse) * 0.35);
+        col += vec3(1.0, 0.86, 0.80) * fb.w * (1.5 + 0.25 * w3 + 0.2 * knot);
+        col = mix(vec3(luma(col)), col, m_ns.y);
+        // the stars are not carried along (sampled without the folding or the flow) and scintillate a little
+        float st = textureLod(neb_a, vec2(p.x, -p.y) * 0.5 + 0.5, lod).w;
+        col += vec3(0.90, 0.95, 1.0) * st * (0.8 + 0.2 * sin(tm * 3.3 + p.x * 57.0 + p.y * 31.0)) * 2.0 * m_nf.w;
+        res = vec4(col, 1.0);
+    }
+    return res;
+}
+
+#endif

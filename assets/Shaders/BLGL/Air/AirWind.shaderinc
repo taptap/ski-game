@@ -1,0 +1,109 @@
+// AirWind.shaderinc - the wind-blown snow's shared parts (scripts/fx/Wind.lua): the streamers' data and plumeAt()
+// (11b_wind.js PLUME_SSL L192-L222) and the wisp fragment (WISP_FS L327-L342).
+// Include after AirLib.shaderinc. The streamers' numbers come as a uniform array (the original's 4 x 32 rgba32f data
+// texture, one row per streamer): u_ws[4 j + k] = texel k of row j (128 vec4 registers, under bgfx's 1023 limit).
+// Positions in it are in the original render frame (Wind.lua writes them as the original did).
+
+#ifndef SKI_AIRWIND_SHADERINC
+#define SKI_AIRWIND_SHADERINC
+
+uniform vec4 u_ws[128];
+// the original's Tex.detail (512^2, mipmapped; SkyRenderer.detailTexture())
+uniform sampler2D air_detail : filter_linear_mipmap, repeat_enable;
+
+// one particle of a streamer: row j, number i of the PS it has. pos / dir are ENGINE space.
+struct Plume
+{
+    vec3 pos;
+    vec3 dir;
+    float s;
+    float em;
+    float str;
+    float L;
+    float seed;
+    float ok;
+    float cr;
+};
+
+// variant: u_p.y (plume b = 1). tm: game time
+Plume plumeAt(uint j, uint i, uint salt, float variant, float tm)
+{
+    Plume P;
+    P.ok = 0.0;
+    P.pos = vec3(0.0);
+    P.dir = vec3(1.0, 0.0, 0.0);
+    P.s = 0.0;
+    P.em = 0.0;
+    P.str = 0.0;
+    P.L = 1.0;
+    P.seed = 0.0;
+    P.cr = 0.0;
+    int b = int(j) * 4;
+    vec4 A0 = u_ws[b];
+    if (A0.w > 0.001)
+    {
+        vec4 A1 = u_ws[b + 1];
+        vec4 A2 = u_ws[b + 2];
+        vec4 A3 = u_ws[b + 3];
+        float T = max(A2.z, 0.5);
+        uint sd = uint(A2.y);
+        float ph = hashu(sd * 7919u + i * 13u + salt);
+        float cy = tm / T + ph;
+        float n = floor(cy);
+        float s = cy - n;
+        vec3 h = hashu3(sd * 104729u + i * 31u + uint(n) * 7u + salt);
+        vec3 h2 = hashu3(sd * 15485863u + i * 17u + uint(n) * 3u + salt * 5u);
+        float tb = tm - s * T;
+        // how much snow the crest gave up at birth: as the gust was then (a gust goes down the plume as a puff)
+        P.em = 0.18 + 0.82 * smoothstep(0.30, 0.82, gustAt(tb, A2.x));
+        vec3 d3 = vec3(A1.x, 0.0, A1.y);
+        vec3 tg = vec3(-A1.y, 0.0, A1.x);
+        float L = A1.w;
+        float Hh = A2.w;
+        float Wc = A3.x;
+        // out along the wind, up as it goes, spreading out, stirred by eddies that grow with it
+        float sp = 0.7 + 0.6 * h.x;
+        float al = L * s * sp;
+        float up = Hh * pow(s, 0.6) * (0.15 + mix(1.4, 0.7, variant) * h.y * h.y);
+        float lat = Wc * (h.z - 0.5) + L * 0.16 * s * (h2.z - 0.5);
+        float ew = L * 0.05 * s;
+        float e1 = sin(tb * 1.7 + h2.x * 30.0 + s * 9.0);
+        float e2 = sin(tb * 1.3 + h2.y * 30.0 + s * 7.0);
+        vec3 posO = A0.xyz + d3 * al + tg * (lat + ew * e1) + vec3(0.0, up + ew * 0.8 * e2, 0.0);
+        vec3 dirO = normalize(d3 * (A1.z * sp)
+            + vec3(0.0, Hh / max(T, 0.5) * 0.6 * (0.15 + 1.4 * h.y * h.y) / max(pow(s, 0.4), 0.3), 0.0));
+        P.pos = oE(posO);
+        P.dir = oE(dirO);
+        P.s = s;
+        P.str = A0.w;
+        P.L = L;
+        P.seed = h2.x;
+        P.cr = A3.y;
+        P.ok = 1.0;
+    }
+    return P;
+}
+
+// a wisp: soft, fibrous along its length, thinned where it meets what stands in front of it or the snow it lies on.
+// uv = (corner, noise offsets), c = (light, opacity), z = (view depth, soft range, stretch, -), sz = scene view depth.
+// Returns the premultiplied colour (rgb) and coverage (a).
+vec4 wispShade(vec4 uv, vec4 c, vec4 z, float sz)
+{
+    vec4 o = vec4(0.0);
+    vec2 q = uv.xy;
+    float r2 = dot(q, q);
+    float ln = max(z.z, 1.0);
+    float n1 = texture(air_detail, vec2(q.x * 0.05 * ln + uv.z, q.y * 0.42 + uv.w)).z;
+    float n2 = texture(air_detail, vec2(q.x * 0.11 * ln + uv.w, q.y * 0.95 + uv.z) + vec2(0.37, 0.61)).z;
+    if (r2 < 1.0)
+    {
+        float fib = sat((n1 * 0.6 + n2 * 0.4 - 0.22) * 2.0);
+        float prof = (1.0 - r2) * (1.0 - 0.5 * r2);
+        float soft = sat((sz - z.x) / max(z.y, 0.05));
+        float a = c.w * prof * fib * soft;
+        o = vec4(c.rgb * a, a);
+    }
+    return o;
+}
+
+#endif

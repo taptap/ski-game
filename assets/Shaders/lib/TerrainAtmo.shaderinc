@@ -1,0 +1,52 @@
+// TerrainAtmo.shaderinc - the sky-side functions the terrain shader calls, taking ORIGINAL render-frame vectors (x right,
+// y up, z uphill; render = world minus the floating origin) and handing them to the sky port's SceneAtmo.shaderinc
+// (engine space: z negated). Original: 02_shaderlib.js SL.common (twiLight, lampLight), SL.fog (skyLut, fogAmount,
+// applyFog), SL.shadow (cloudShade).
+//
+// u_skyOk = 1 once scripts/sky/SkyRenderer.lua has baked the sky LUT and bound it to `sky_lut` (Terrain.lua sets it);
+// until then tSkyLut falls back to a stand-in built from the sky irradiance, so the fog keeps a plausible colour in
+// scenes without the sky renderer (dev tests).
+
+#ifndef SKI_TERRAIN_ATMO_SHADERINC
+#define SKI_TERRAIN_ATMO_SHADERINC
+
+#include "res://Shaders/lib/SceneAtmo.shaderinc"
+
+uniform float u_skyOk = 0.0;
+
+vec3 toEngine(vec3 v) { return vec3(v.x, v.y, -v.z); }
+vec3 tSunDir() { return vec3(u_sunDir.x, u_sunDir.y, -u_sunDir.z); }
+
+vec3 tTwiLight(vec3 N) { return twiLight(toEngine(N)); }
+vec3 tLampPos() { return vec3(u_lamp.x, u_lamp.y, -u_lamp.z); }
+vec3 tLampLight(vec3 wp) { return lampLight(toEngine(wp)); }
+float tCloudShade(vec3 wp) { return cloudShade(toEngine(wp)); }
+
+// skyLut toward d; without the LUT a stand-in (sky irradiance shaded by elevation, a glow toward the sun)
+vec3 tSkyLut(vec3 d)
+{
+    if (u_skyOk > 0.5) { return skyLut(toEngine(d)); }
+    float up = sat(d.y);
+    vec3 sky = u_ambSky.rgb * mix(vec3(0.62, 0.60, 0.56), vec3(0.36, 0.40, 0.46), sqrt(up));
+    float mu = dot(normalize(d), tSunDir());
+    sky += u_sunCol.rgb * 0.012 * pow(sat(mu * 0.5 + 0.5), 8.0);
+    return mix(sky, u_ambSky.rgb * 2.4, u_twi.w * 0.85);
+}
+
+float tFogAmount(vec3 wp, vec3 cam) { return fogAmount(toEngine(wp), toEngine(cam)); }
+
+// applyFog as (fog colour, amount) for the engine's FOG output
+vec4 tFog(vec3 wp, vec3 cam)
+{
+    if (u_skyOk > 0.5) { return fogOut(toEngine(wp), toEngine(cam)); }
+    vec3 v = wp - cam;
+    float dist = length(v);
+    vec3 d = v / max(dist, 1e-3);
+    vec3 hd = normalize(vec3(d.x, max(d.y, -0.02) * 0.4 + 0.03, d.z));
+    vec3 fc = tSkyLut(hd);
+    float mu = dot(d, tSunDir());
+    fc += u_sunCol.rgb * (hg(mu, 0.72) * 0.55 + hg(mu, 0.2) * 0.15) * 0.25;
+    return vec4(fc, tFogAmount(wp, cam));
+}
+
+#endif

@@ -1,0 +1,35 @@
+# 下面是 kit 与本地开发文件，由引擎的 tools/dev/create_local_project.py 生成，--refresh 可重建，不提交
+AGENTS.md
+CLAUDE.md
+LOCAL-DEV.md
+engine-docs/
+editor-docs/
+plugin-docs/
+examples/
+templates/
+urhox-libs/
+schemas/
+.emmylua/
+.cli/
+.installer/
+.claude/
+.agents/
+tools/run-local.sh
+tools/localize_refs.py
+tools/editor_mcp.py
+scripts/.luarc.json
+
+# 开发用的测试、对比与烘焙工具和移植记录：只留在本机，不进仓库，也不进游戏包（见 .project/settings.json asset_ignores）
+scripts/dev/
+assets/**/Dev/
+assets/Shaders/BLGL/DebugTerrain.shader
+tools/
+docs/
+__pycache__/
+
+# 临时文件（截图、验证报告）与构建产物
+.tmp/
+.build/
+dist/
+*.log
+.DS_Store

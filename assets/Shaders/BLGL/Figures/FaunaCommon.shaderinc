@@ -1,0 +1,126 @@
+// FaunaCommon.shaderinc - the lighting the animals share (Deer.shader: the deer and its antlers; Fauna.shader: hare,
+// fox, ibex, eagle). Port of the common tail of Cold Smoke's DEER_FS (src/08b_deer.js L477-510) and FAUNA_FS
+// (src/08c_fauna.js L1201-1236): wrap diffuse (ndl + 0.3 fur), hemisphere ambient + twilight band x AO, the backlit fuzz
+// that edges the coat with fire, the rim, a feather's translucency, the Blinn highlight, the wet glint and sky mirror of
+// eyes and noses, the headlamp (and the eye throwing it straight back), the fog; plus FAUNA_FS's dithered fade.
+//
+// Split between the engine's stages (as SkierCommon.shaderinc):
+//   vertex()    v_bp / v_bn = the bind pose in the original's frame (the original shaders paint by bp / bn, the
+//               position and normal before skinning); in the shadow pass the fauna caster is pushed 0.03 m along
+//               its normal (08c VS), the deer's is not (08b VS).
+//   fragment()  everything that does not depend on the sun: EMISSION = faunaAmbient() (ambient, sky fuzz, sky mirror,
+//               headlamp), FOG = fogOut(); the material numbers go to light() through v_m1 / v_m2 and BACKLIGHT
+//               (x vane, y gloss: light-stage built-ins carry fragment values unchanged, verify-render.md 1a; a varying
+//               written in vertex() may not be written again in fragment()).
+//   light()     the sun (or moon) terms; ATTENUATION = the original's shadowAt, SKI_SUN_RADIANCE = sunCol.
+// Materials using this file must go through SkyRenderer.bindMaterial (Globals + sky_lut), see FaunaView.lua.
+//
+// Skinned users: texture unit 3 holds the skinning matrices; with sky_lut (unit 0) and detail_map (unit 1) the
+// animals' shaders never reach it. Varyings: all 4 custom slots are used here.
+
+#ifndef FAUNA_COMMON_SHADERINC
+#define FAUNA_COMMON_SHADERINC
+
+#include "res://Shaders/lib/SceneAtmo.shaderinc"
+
+// x: how much of the animal is there 0..1 (the original M.p.y, deer 1), y: snow sifted on its back (M.p.z),
+// z: snow on its face (M.p.w, fauna only), w: Deer.shader: 1 = this is the antler model (static, head frame).
+// Per drawable (Drawable:SetInstanceShaderParameter), so one material serves every animal of a kind.
+instance uniform vec4 u_fauna = vec4(1.0, 0.6, 0.0, 0.0);
+
+varying vec4 v_bp;      // vertex -> fragment: bind-pose position, ORIGINAL frame (x, y, -z); w: Deer.shader antler y
+varying vec4 v_bn;      // vertex -> fragment: bind-pose normal, ORIGINAL frame
+varying vec4 v_m1;      // fragment -> light: specP, specS, sheen, fur
+varying vec4 v_m2;      // fragment -> light: xyz the mesh normal before the hair turned it (engine world), w spare
+
+// Coming and going: thinned out through a dither that moves every frame, never switched (FAUNA_FS fDith, L1168-1172).
+// The pattern is the original's: pixel coordinates (top-left, as v.clip.xy) jittered by the frame counter mod 64
+// (U.origin.w there, u_origin.w here). Not in the shadow pass: the original draws the shadow whole once fade > 0.5
+// (FaunaView switches castShadows).
+// (shadowPass: IN_SHADOW_PASS of the caller; varyings and stage built-ins belong to vertex() / fragment() themselves)
+bool faunaFadeCut(vec2 fragXY, bool shadowPass)
+{
+    bool cut = false;
+    float fd = u_fauna.x;
+    if (fd < 0.999 && !shadowPass)
+    {
+        float f = u_origin.w - 64.0 * floor(u_origin.w / 64.0);
+        float d = fract(52.9829189 * fract(dot(fragXY + 5.588238 * f, vec2(0.06711056, 0.00583715))));
+        cut = d >= fd;
+    }
+    return cut;
+}
+
+// Everything lit by the sky and the headlamp: returns EMISSION. alb: albedo, N: the hair-turned normal, N0: the mesh
+// normal, V / wp: engine world space.
+vec3 faunaAmbient(vec3 alb, vec3 N, vec3 N0, vec3 V, vec3 wp, float ao, float sheen, float gloss)
+{
+    float ndv = sat(dot(N, V));
+    float fr = pow(1.0 - ndv, 3.0);
+    vec3 amb = u_ambSky.rgb * (0.5 + 0.5 * N.y) + u_ambGnd.rgb * (0.5 - 0.5 * N.y) * 1.25 + twiLight(N);
+    vec3 col = alb * amb * ao;
+    // the fuzz against the sky
+    col += alb * u_ambSky.rgb * sheen * fr * 0.6 * ao;
+    if (gloss > 0.0)
+    {
+        // a wet eye or nose mirrors the sky above and the snow below
+        vec3 R = reflect(-V, N0);
+        // (max: guards against a negative / NaN LUT texel, as SkierCommon)
+        vec3 env = max(skyLut(normalize(vec3(R.x, abs(R.y) * 0.9 + 0.02, R.z))), vec3(0.0));
+        env = mix(env, vec3(0.75, 0.80, 0.90) * (u_ambSky.rgb + u_sunCol.rgb * 0.35), sstep(0.05, -0.25, R.y));
+        col += env * gloss * (0.06 + 0.94 * pow(1.0 - ndv, 5.0));
+    }
+    // after dark an animal that crosses the beam of the headlamp is lit by it, and its eye throws the light straight
+    // back. (Branch-free: lampLight() is 0 with the lamp off; the original's `if (U.lamp.w > 0) if (ll.x > 2e-5)` is
+    // the same sum. A branch round this cost the skier's shader 11 ms on D3D11, see verify-figures.md "Look".)
+    {
+        vec3 dl = u_lamp.xyz - wp;
+        float r2 = max(dot(dl, dl), 1e-8);
+        float rl = sqrt(r2);
+        vec3 Ld = dl / rl;
+        float c = dot(-dl, u_lampDir.xyz) / sqrt(max(r2, 1e-4));
+        vec3 ll = vec3(1.0, 0.85, 0.64) * (max(u_lamp.w, 0.0) * lampCone(c) / (r2 + 30.0));
+        col += ll * (alb * sat((dot(N, Ld) + 0.35) / 1.35) * (0.6 + 0.4 * ao)
+                     + gloss * 6.0 * pow(max(dot(N0, normalize(V + Ld)), 0.0), 40.0));
+    }
+    return col;
+}
+
+// The sun's (or the moon's) share. ATTENUATION = the shadow, LIGHT_COLOR / PI = sunCol.
+void light()
+{
+    vec3 sun = SKI_SUN_RADIANCE;
+    float sh = ATTENUATION;
+    vec3 N = NORMAL;
+    vec3 V = VIEW;
+    vec3 L = LIGHT;
+    vec3 alb = ALBEDO;
+    float specP = v_m1.x;
+    float specS = v_m1.y;
+    float sheen = v_m1.z;
+    float fur = v_m1.w;
+    float vane = BACKLIGHT.x;
+    float gloss = BACKLIGHT.y;
+    vec3 N0 = v_m2.xyz;
+    float ndl = dot(N, L);
+    float ndv = sat(dot(N, V));
+    // a coat lets the light round onto its shaded side
+    float wrapD = sat((ndl + 0.3 * fur) / (1.0 + 0.3 * fur));
+    vec3 col = alb * sun * (wrapD * sh);
+    // against the light the coat is edged with fire: every hair that stands clear of the body carries the sun through it
+    float fr = pow(1.0 - ndv, 3.0);
+    float back = sat(dot(-V, L) * 0.5 + 0.5);
+    col += (alb * 0.8 + 0.035) * sun * (sheen * fr * (0.2 + 1.5 * back * back) * sh * sat(ndl * 2.0 + 0.9));
+    float rim = pow(1.0 - ndv, 2.6) * back * back * sat(ndl * 1.2 + 1.0) * sh;
+    col += (alb * 0.8 + 0.085) * sun * (rim * (0.5 + 1.6 * sheen));
+    // a feather lets the sun through it
+    col += alb * sun * (vane * 0.55 * sat(-ndl) * sh);
+    vec3 Hh = normalize(V + L);
+    vec3 spec = sun * (sh * specS * pow(max(dot(N, Hh), 0.0), specP) * sat(ndl * 4.0));
+    // the sun's glint in a wet eye
+    spec += sun * (sh * gloss * 1.5 * pow(max(dot(N0, Hh), 0.0), 300.0));
+    DIFFUSE_LIGHT += col;
+    SPECULAR_LIGHT += spec;
+}
+
+#endif

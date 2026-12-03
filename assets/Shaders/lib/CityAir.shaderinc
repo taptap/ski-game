@@ -1,0 +1,94 @@
+// CityAir.shaderinc - the far city's frame and the cloud deck it stands in, shared by Vista.shader and the four city
+// light shaders (CityFace / CitySpot / CityBeam / CityGlow). Port of Cold Smoke's src/16_vista.js cityAirSSL (L771-L784),
+// the constants of vistaSSL / cityLightSSL (Vista.* L5-L17) and SEA_MAP_SSL (05_sky.js L466-L479).
+//
+// Needs, declared before the include: Globals.shaderinc + Common.shaderinc, `uniform sampler2D detail` (the original's
+// Tex.detail: mips, repeat), and the helpers pixAng() (one pixel in radians) and skyTime() (game time, s).
+// Frame: every direction / position here is in the ORIGINAL frame (x right, y up, downhill = -z), relative to the eye.
+
+#ifndef SKI_CITYAIR_SHADERINC
+#define SKI_CITYAIR_SHADERINC
+
+// ---- the panoramas' layout (Vista.AZ .. cityW, 16_vista.js L6-L10; farW is the desktop size, 99_main.js:45)
+const float FAR_AZ = 1.25;
+const float FAR_EL0 = -0.034;
+const float FAR_EL1 = 0.090;
+const float FAR_TEXEL = 0.0008138;          // 2 AZ / farW
+const float CITY_AZ = 0.14;
+const float CITY_HALF = 0.22;
+const float CITY_EL0 = -0.105;
+const float CITY_EL1 = 0.098;
+const float CITY_W = 1024.0;
+const float CITY_H = 496.0;
+const float CITY_TEXEL = 0.0004297;         // 2 cityHalf / cityW
+const float C_DECK = 950.0;                 // the deck's floor below the eye (m)
+const float CITY_NEAR = 8600.0;
+const float CITY_SPAN = 6400.0;
+const float CITY_TOP = 2060.0;
+// the city's frame on the ground: centre (m from the eye), u to the right as seen from the mountain, w away from it
+const vec2 CITY_C = vec2(1604.7458184, -11387.4839564);
+const vec2 CITY_U = vec2(0.990216, 0.1395431);
+const vec2 CITY_W2 = vec2(0.1395431, -0.990216);
+
+// ---- the stacked atlases written by tools/gen/gen_vista.js: A rows, 16 pad rows, B rows
+const float FAR_ROWS = 528.0;               // 256 + 16 + 256
+const float CITY_ROWS = 1008.0;             // 496 + 16 + 496
+vec2 farUvA(vec2 uv) { return vec2(uv.x, uv.y * (256.0 / FAR_ROWS)); }
+vec2 farUvB(vec2 uv) { return vec2(uv.x, (272.0 + uv.y * 256.0) / FAR_ROWS); }
+vec2 cityUvA(vec2 uv) { return vec2(uv.x, uv.y * (CITY_H / CITY_ROWS)); }
+vec2 cityUvB(vec2 uv) { return vec2(uv.x, (CITY_H + 16.0 + uv.y * CITY_H) / CITY_ROWS); }
+
+// clip z / w that lies just in front of the far plane (pass PROJECTION_MATRIX: built-ins are not visible in helper
+// functions): the depth of view depth 0.98 * far, the same plane the cumulus use (Common.shaderinc farNdcZ). (Was a
+// fixed 1e-6 / 0.999999 picked by the sign of the depth at infinity: right on D3D11 reversed Z, but its plane moved
+// with the near clip (13.3 km at near 0.25, 12.3 km at the first-person 0.10) and it is wrong for a reversed [-1, 1]
+// GL depth range.)
+float farZ(mat4 proj) { return farNdcZ(proj, u_camBasis.w); }
+
+// where a direction falls in the city's panorama
+vec2 cityUV(vec3 d)
+{
+    return vec2((atan(d.x, -d.z) - CITY_AZ) / (2.0 * CITY_HALF) + 0.5,
+                (CITY_EL1 - atan(d.y, length(d.xz))) / (CITY_EL1 - CITY_EL0));
+}
+
+// ---- the cloud deck as the city stands in it
+// the deck's billows: rounded tops with creases between them (0 in a crease, about 1 on a top)
+float deckA(vec2 p, float lod)
+{
+    float q = textureLod(detail, p / 17000.0, lod).z * 2.0 - 1.0;
+    return sqrt(q * q + 0.003) * 1.9;
+}
+
+// the deck swallows the lower floors: its billows stand at different heights, and wisps hang round the floors just
+// above them. For a point h metres above the deck's floor and dist metres off along d: x = how much of it shows,
+// y = how much of what shows the wisps veil
+vec2 cityFeet(vec3 d, float dist, float h)
+{
+    vec2 pp = normalize(d.xz) * dist + vec2(u_skyP.y * 9000.0, u_skyP.y * 2500.0);
+    float wl = textureLod(detail, pp / 900.0 + vec2(0.11, 0.83) + h * 0.0011, 0.0).z;
+    float top = min(deckA(pp, log2(max(dist * pixAng() / sqrt(max(-d.y, 0.02)) / 33.0, 1.0))), 1.0) * 260.0
+              + 40.0 * (wl - 0.42);
+    return vec2(smoothstep(-10.0, 110.0, h - top),
+                (1.0 - smoothstep(0.0, 130.0, h - top)) * smoothstep(0.40, 0.70, wl) * 0.65);
+}
+
+// ---- the cloud sea's panorama (05_sky.js SEA = { deck 950, top 376, k 0.75, ta 0.40, tb 0.90, wind [28, 9], K 1.5,
+// air 26000 }): bearings packed closer down the valley than behind, rows closer toward the horizon.
+// p = horizontal offset from the eye, drop = how far below the eye (any unit, the same for both)
+const float SEA_TOP = 376.0;
+const float SEA_AIR = 26000.0;
+vec2 seaUV(vec2 p, float drop)
+{
+    float az = atan(p.x, -p.y);
+    float th = atan(drop, length(p));
+    float v = min(th / 0.4, 1.0);
+    for (int i = 0; i < 4; i++)
+    {
+        float c = v * v * v;
+        v -= (0.4 * v + 0.9 * c * v - th) / (0.4 + 3.6 * c);
+    }
+    return vec2(0.5 + (az + 0.75 * sin(az)) * 0.15915494, sat(v));
+}
+
+#endif

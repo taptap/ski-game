@@ -1,0 +1,45 @@
+// CloudSeaMap.shaderinc - where in the cloud sea's panorama keys a direction lies (Cold Smoke src/05_sky.js SEA +
+// SEA_MAP_SSL L466-L478). For whoever samples the keys (Vista.shader's cloudSea(), the city lights' seaRange()).
+// The keys themselves are baked by CloudSeaBakeCS.shader and handed out by scripts/sky/Clouds.lua (Clouds.seaKeys()).
+//
+// FRAME: the ORIGINAL frame (x right, y up, downhill = -z), as SkyUniforms.shaderinc's oDir() gives it.
+//
+// Key layout (2560 x 384 RGBA16F; sampler: linear, U repeat, V clamp, no mips - set by Clouds.lua on the textures):
+//   u = 0.5 + (az + SEA_K sin az) / 2pi, az = atan(x, -z) (bearings packed closer down the valley than behind)
+//   v = row of the drop angle th below the horizon: th = SEA_TA v + SEA_TB v^4 (rows closer toward the horizon)
+//   texel = (light from the sun, from the sky, bounced up from the deck, distance to the cloud seen that way in km)
+// The original's cloudSea() (05_sky.js CLOUDSEA_SSL L480-L497) reads them as:
+//   r0 = textureLod(sea_b, seaUV(d.xz, max(-d.y, 1e-4)), 0).a * 1000;  p0 = d.xz * r0;  dr = max(-d.y, 1e-4) * r0;
+//   a = textureLod(sea_a, seaUV(p0 - SEA_WK * cs.y, dr), 0);  b = textureLod(sea_b, seaUV(p0 - SEA_WK * cs.z, dr), 0);
+//   k = mix(a, b, cs.x);  t = k.a * 1000;  ... colour = (sunCol + twi*0.8) * k.r * (1 - 0.6 cityShadow) + ambSky * k.g
+//   + ambGnd * k.b (+ the city's glow), then mix(haze, c, exp(-t / SEA_AIR))
+// with cs = (f, oA, oB, -) from Clouds.seaKeys() (f = blend, oA / oB = how far the wind has carried each key, in keys).
+
+#ifndef SKI_CLOUDSEAMAP_SHADERINC
+#define SKI_CLOUDSEAMAP_SHADERINC
+
+const float SEA_DECK = 950.0;          // how far below the eye the deck's floor lies (m)
+const float SEA_TOP = 376.0;           // how high cloud can stand above that floor (m)
+const float SEA_K = 0.75;              // azimuth packing
+const float SEA_TA = 0.4;              // drop-angle packing th = TA v + TB v^4
+const float SEA_TB = 0.9;
+const float SEA_AIR = 26000.0;         // haze length (m)
+const vec2 SEA_WIND = vec2(28.0, 9.0); // the deck's wind (m/s, original frame x / z)
+const vec2 SEA_WK = vec2(42.0, 13.5);  // SEA_WIND * K (K = 1.5 s between keys): the wind's carry per key
+
+// where in the panorama a point lies: p = its horizontal offset from the eye, drop = how far below the eye (any unit,
+// the same for both)
+vec2 seaUV(vec2 p, float drop)
+{
+    float az = atan(p.x, -p.y);
+    float th = atan(drop, length(p));
+    float v = min(th / SEA_TA, 1.0);
+    for (int i = 0; i < 4; i++)
+    {
+        float c = v * v * v;
+        v -= (SEA_TA * v + SEA_TB * c * v - th) / (SEA_TA + 3.6 * c);
+    }
+    return vec2(0.5 + (az + SEA_K * sin(az)) * 0.15915494, clamp(v, 0.0, 1.0));
+}
+
+#endif

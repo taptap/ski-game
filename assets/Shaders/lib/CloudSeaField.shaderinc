@@ -1,0 +1,124 @@
+// CloudSeaField.shaderinc - the sea of cloud as a volume: q = a spot on the map (m from the eye, carried along by the
+// wind), y = height above the deck's floor (m). Port of Cold Smoke's src/13_clouds.js SEA_FIELD_SSL L471-L532 (the
+// wind's direction constants as the original's seaF() prints them for SEA.wind = (28, 9)).
+// Needs CloudVol.shaderinc (vol). sea_p = the original's M.p: (time, extinction per metre, strength of the forward
+// gleam, rate of change).
+
+#ifndef SKI_CLOUDSEAFIELD_SHADERINC
+#define SKI_CLOUDSEAFIELD_SHADERINC
+
+#include "res://Shaders/lib/CloudVol.shaderinc"
+
+uniform vec4 sea_p;
+
+// (across the wind, along it): the deck is drawn out into streets along the wind
+vec2 seaRot(vec2 q)
+{
+    return vec2(q.x * 0.306009 - q.y * 0.952029, q.x * 0.952029 + q.y * 0.306009);
+}
+
+// the lie of the deck without its cells: (mean height of its top, how high the cells stand, how lively this part is
+// 0..1). A broad swell, long rolls, and stretches where it lies flat and thin as fog between stretches where it heaps up
+vec3 seaBase(vec2 q)
+{
+    float tt = sea_p.x * sea_p.w;
+    vec4 sw = vol(vec3(q / 23000.0 + vec2(0.13, 0.71), tt * 0.0012));
+    vec2 qr = seaRot(q);
+    vec4 ro = vol(vec3(qr.x / 3100.0, qr.y / 12000.0, tt * 0.0025 + 0.4));
+    float vig = smoothstep(0.30, 0.70, sw.g);
+    float mean = 150.0 + 110.0 * (sw.a - 0.5) + 60.0 * (ro.g - 0.5) * (0.4 + 0.6 * vig);
+    return vec3(mean, min(45.0 + 95.0 * vig, (mean - 35.0) * 1.4), vig);
+}
+
+// how much of it can no longer be told apart at range t (0 all there .. 1 gone): (the cells, the shreds and small
+// bumps, the lumps)
+vec3 seaLod(float t)
+{
+    return vec3(smoothstep(16000.0, 38000.0, t), smoothstep(4500.0, 11000.0, t), smoothstep(8000.0, 22000.0, t));
+}
+
+// the cells: rounded crowns with creases between them, longer along the wind than across; they turn over as time
+// passes. On the crowns sit lumps a third their size. (0 crease .. 1 crown, the same for the small bumps, the lumps)
+vec3 seaCells(vec2 q, vec3 lod)
+{
+    float tt = sea_p.x * sea_p.w;
+    vec2 qr = seaRot(q);
+    vec4 c1 = vol(vec3(qr.x / 3000.0, qr.y / 5200.0, tt * 0.004 + 0.2));
+    vec4 c2 = vol(vec3((qr.x * 0.9 - qr.y * 0.43) / 1900.0 + 0.5, (qr.x * 0.43 + qr.y * 0.9) / 2900.0 + 0.3, tt * 0.0045 + 0.7));
+    float lu = 0.56;
+    if (lod.z < 0.999)
+    {
+        lu = mix(vol(vec3((qr.x * 0.94 + qr.y * 0.34) / 1150.0 + 0.3, (qr.y * 0.94 - qr.x * 0.34) / 1650.0 + 0.6,
+                          tt * 0.004 + 0.1)).r, 0.56, lod.z);
+    }
+    return vec3(mix(c1.r * 0.62 + c2.r * 0.38, 0.59, lod.x), mix(c2.b, 0.58, lod.y), lu);
+}
+
+// how high the lumps stand (m) on a cell of crown-ness cx where the cells stand by high
+float seaLump(float by, float cx)
+{
+    return (18.0 + 0.30 * by) * (0.25 + 0.75 * smoothstep(0.35, 0.75, cx));
+}
+
+float seaHeight(vec3 b, vec3 c)
+{
+    return b.x + b.y * (c.x - 0.59 + 0.16 * (c.y - 0.58)) + seaLump(b.y, c.x) * (c.z - 0.56);
+}
+
+// its top as a height field: (height, the mean height hereabouts, liveliness, how open to the sky: 0.4 deep in a
+// crease .. 1 on a crown)
+vec4 seaTop(vec2 q, vec3 lod)
+{
+    vec3 b = seaBase(q);
+    vec4 r = vec4(b.x, b.x, b.z, 0.874);
+    // (where creases can no longer be told apart their share of the sky is the average)
+    if (lod.x < 0.999)
+    {
+        vec3 c = seaCells(q, lod);
+        r = vec4(seaHeight(b, c), b.x, b.z,
+                 mix(0.62, 1.0, smoothstep(0.20, 0.60, c.x)) * mix(1.0, 0.925, lod.x)
+                     * mix(0.68, 1.0, smoothstep(0.12, 0.60, c.z)) * mix(1.0, 0.945, lod.z));
+    }
+    return r;
+}
+
+// (density 0..1, clear height above anything that could be cloud here). The top is no surface: over some tens of
+// metres the dry air above eats into it and shreds of it lift off, drawn out along the wind. t: how far off (m)
+vec2 seaDens(vec2 q, float y, vec3 lod, float t)
+{
+    vec3 b = seaBase(q);
+    float gap = y - (b.x + (0.61 * b.y + 8.0) * (1.0 - lod.x) + 46.0);
+    if (gap > 0.0)
+    {
+        return vec2(0.0, gap);
+    }
+    float h = b.x;
+    float soft = 36.0;
+    // (a rising crown has a hard edge, the air sinking between the crowns is full of thinning fog)
+    if (lod.x < 0.999)
+    {
+        vec3 c = seaCells(q, lod);
+        h = seaHeight(b, c);
+        soft = mix(36.0, mix(46.0, 16.0, smoothstep(0.35, 0.75, c.x) * (0.4 + 0.6 * smoothstep(0.35, 0.75, c.z))),
+                   1.0 - lod.z);
+    }
+    float dp = h - y;
+    if (dp < -56.0)
+    {
+        return vec2(0.0);
+    }
+    float n = 0.5;
+    if (t < 22000.0 && dp < 56.0)
+    {
+        float tt = sea_p.x * sea_p.w;
+        vec2 qr = seaRot(q);
+        vec3 p3 = vec3(qr.x, y * 1.5, qr.y * 0.55);
+        vec4 e1 = vol(p3 / 640.0 + vec3(0.0, -tt * 0.004, tt * 0.0022));
+        vec4 e2 = vol(p3 / 205.0 + vec3(tt * 0.0025, -tt * 0.0036, tt * 0.0025));
+        n = mix(mix(e1.r * 0.35 + e1.g * 0.30 + e2.g * 0.35, e1.r * 0.45 + e1.g * 0.38 + 0.085, lod.y), 0.5,
+                smoothstep(9000.0, 22000.0, t));
+    }
+    return vec2(sat(0.5 + dp / soft + (n - 0.5) * 1.4), 0.0);
+}
+
+#endif

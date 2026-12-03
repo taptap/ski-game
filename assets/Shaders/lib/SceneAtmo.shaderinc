@@ -1,0 +1,183 @@
+// SceneAtmo.shaderinc - how the scene follows the sky: the sky LUT, fog / aerial perspective, the twilight band light,
+// the headlamp, the ground's cloud shadows. Port of Cold Smoke's src/02_shaderlib.js SL.common (twiLight, lampCone,
+// lampLight, skyUV) L83-L103, SL.fog L107-L128 and the cloud shadows of SL.shadow L144-L154.
+// Include with:  #include "res://Shaders/lib/SceneAtmo.shaderinc"   (it includes Globals.shaderinc and Common.shaderinc)
+//
+// Lua side: every material that includes this file must be handed to SkyRenderer.bindMaterial(material) once (it
+// registers the material with render/Globals.lua and binds the LUT texture to `sky_lut`). The per-frame values come
+// from Globals (u_sunDir, u_sunCol, u_ambSky, u_ambGnd, u_twi, u_fogA, u_skyP, u_cloudP, u_lamp, u_lampDir,
+// u_origin, u_player), written by scripts/sky/SkyRenderer.lua.
+//
+// Frames: wp, N, cam are ENGINE-space world positions / directions (the same space as VERTEX after MODEL_MATRIX,
+// CAMERA_POSITION_WORLD, NORMAL in world space). Everything here is invariant under the z flip between the engine
+// and the original frame, except cloudShade, which converts to the original frame itself.
+//
+// Sampler budget: one (`sky_lut`).
+//
+// Functions (stable interface; the original's names):
+//   vec2  skyUV(vec3 d, vec3 sun)              LUT coordinates of direction d for a light toward `sun`
+//   vec3  skyLut0(vec3 d)                      clear-sky radiance toward d (already scaled by the sky's ND, u_skyP.x)
+//   vec3  skyLut(vec3 d)                       ... greyed toward the overcast's light under heavy snow (u_twi.w)
+//   float fogAmount(vec3 wp, vec3 cam)         0..1 haze between cam and wp (height fog, analytic along the ray)
+//   vec3  fogColor(vec3 wp, vec3 cam)          the haze's colour (sky behind it + sun-lit forward scattering)
+//   vec4  fogOut(vec3 wp, vec3 cam)            (fogColor, fogAmount): write it to the SurfaceShader FOG output
+//   vec3  applyFog(vec3 col, vec3 wp, vec3 cam) mix(col, fogColor, fogAmount) for unshaded materials / particles
+//   vec3  twiLight(vec3 N)                     the bright band low on the sun's bearing (what lights a slope at dusk)
+//   float lampCone(float c)                    the headlamp's beam profile (c = cos of the angle off its axis)
+//   vec3  lampLight(vec3 wp)                   headlamp irradiance arriving at wp (multiply by the surface response)
+//   float cloudShade(vec3 wp)                  1 = in the sun, down to 1 - u_cloudP.z under a drifting cloud shadow
+//   hg(c, g), sstep, luma, sat ...             from Common.shaderinc
+// Macro, inside light() only:
+//   SKI_SUN_RADIANCE                           LIGHT_COLOR / PI: the original's sunCol (the engine light runs at
+//                                              brightness PI so that engine PBR materials match; verify-render task 5)
+
+#ifndef SKI_SCENEATMO_SHADERINC
+#define SKI_SCENEATMO_SHADERINC
+
+#include "res://Shaders/lib/Globals.shaderinc"
+#include "res://Shaders/lib/Common.shaderinc"
+
+// 128 x 64 RGBA16F sky-view LUT baked by SkyLutCS.shader (u = azimuth from the sun 0..PI, v = elevation, packed
+// toward the horizon). Linear, clamped, no mips, as the original's tSky.
+// SKI_SKY_LUT_FETCH: a material at its limit of 8 samplers reads a copy of the LUT kept in a texture of its own and
+// defines `vec3 skyLutFetch(vec2 uv)` (bilinear, clamped, as this sampler) before including this file; it then has no
+// `sky_lut` (the terrain: rows 512..575 of its NS atlas, scripts/terrain/Clipmap.lua CM.copySky).
+#ifndef SKI_SKY_LUT_FETCH
+uniform sampler2D sky_lut : filter_linear, repeat_disable;
+#endif
+
+#define SKI_SUN_RADIANCE (LIGHT_COLOR * (1.0 / 3.14159265))
+
+// ---------------------------------------------------------------- sky LUT
+
+// sky-view LUT: u = azimuth from the sun (0..PI mirrored), v = elevation with extra resolution at the horizon
+vec2 skyUV(vec3 d, vec3 sun)
+{
+    float el = asin(clamp(d.y, -1.0, 1.0));
+    vec2 sh = normalize(sun.xz + vec2(1e-5, 0.0));
+    vec2 dh = normalize(d.xz + vec2(1e-5, 0.0));
+    float az = acos(clamp(dot(sh, dh), -1.0, 1.0));
+    float vv = 0.5 + 0.5 * sign(el) * sqrt(abs(el) / (SKI_PI * 0.5));
+    return vec2(az / SKI_PI * (127.0 / 128.0) + 0.5 / 128.0, 1.0 - (vv * (63.0 / 64.0) + 0.5 / 64.0));
+}
+
+vec3 skyLut0(vec3 d)
+{
+#ifdef SKI_SKY_LUT_FETCH
+    return skyLutFetch(skyUV(d, u_sunDir.xyz)) * u_skyP.x;
+#else
+    return textureLod(sky_lut, skyUV(d, u_sunDir.xyz), 0.0).rgb * u_skyP.x;
+#endif
+}
+
+// (under heavy snow's overcast, u_twi.w, the air and what is mirrored take the overcast's grey, not the clear sky's blue)
+vec3 skyLut(vec3 d)
+{
+    return mix(skyLut0(d), u_ambSky.rgb * 2.4, u_twi.w * 0.85);
+}
+
+// ---------------------------------------------------------------- fog / aerial perspective
+
+// exponential height fog, analytic integral along the ray (u_fogA: density, 1/900, reference height, far fade)
+float fogAmount(vec3 wp, vec3 cam)
+{
+    vec3 v = wp - cam;
+    float dist = length(v);
+    float k = u_fogA.y;
+    float h0 = cam.y - u_fogA.z;
+    float dy = v.y;
+    float t = k * dy;
+    if (abs(t) < 1e-3)
+    {
+        t = 1e-3;
+    }
+    float od = u_fogA.x * dist * exp(-k * h0) * (1.0 - exp(-t)) / t;
+    return 1.0 - exp(-od);
+}
+
+// haze takes the colour of the sky behind it, flattened toward the horizon band so far terrain melts into the cloud
+// sea; toward the sun it is lit (forward scattering)
+vec3 fogColor(vec3 wp, vec3 cam)
+{
+    vec3 v = wp - cam;
+    float dist = length(v);
+    vec3 d = v / max(dist, 1e-3);
+    vec3 hd = normalize(vec3(d.x, max(d.y, -0.02) * 0.4 + 0.03, d.z));
+    vec3 fc = skyLut(hd);
+    float mu = dot(d, u_sunDir.xyz);
+    fc += u_sunCol.rgb * (hg(mu, 0.72) * 0.55 + hg(mu, 0.2) * 0.15) * 0.25;
+    return fc;
+}
+
+vec4 fogOut(vec3 wp, vec3 cam)
+{
+    return vec4(fogColor(wp, cam), fogAmount(wp, cam));
+}
+
+vec3 applyFog(vec3 col, vec3 wp, vec3 cam)
+{
+    return mix(col, fogColor(wp, cam), fogAmount(wp, cam));
+}
+
+// ---------------------------------------------------------------- the light of the twilight band, the headlamp
+
+// the sky is not evenly bright: low on the sun's bearing lies a band many times brighter than the rest, and at dusk it is
+// the main light. Whatever faces that way takes its colour.
+vec3 twiLight(vec3 N)
+{
+    vec2 h = normalize(u_sunDir.xz + vec2(1e-5, 0.0));
+    float g = sat(dot(N, vec3(h.x * 0.97, 0.24, h.y * 0.97)) * 0.5 + 0.5);
+    return u_twi.rgb * (g * g * g);
+}
+
+// the skier's headlamp: a warm spot inside a wide faint flood (an LED's hot centre over its flood)
+float lampCone(float c)
+{
+    float s = smoothstep(0.80, 0.998, c);
+    float hot = smoothstep(0.955, 0.999, c);
+    return 0.06 * smoothstep(0.30, 0.85, c) + s * s + 0.9 * hot * hot * hot;
+}
+
+// what arrives at wp from the headlamp (to be multiplied by how the surface answers it); it throws no shadows
+vec3 lampLight(vec3 wp)
+{
+    vec3 r = vec3(0.0);
+    if (u_lamp.w > 0.0)
+    {
+        vec3 d = wp - u_lamp.xyz;
+        float r2 = dot(d, d);
+        float c = dot(d, u_lampDir.xyz) / sqrt(max(r2, 1e-4));
+        r = vec3(1.0, 0.85, 0.64) * (u_lamp.w * lampCone(c) / (r2 + 30.0));
+    }
+    return r;
+}
+
+// ---------------------------------------------------------------- cloud shadows on the ground
+
+// two octaves of lattice noise that repeat every 1024 m (so the pattern survives the floating origin), drifting with
+// the wind; the clouds part round the skier (a sunlit clearing travels with them)
+float cloudLat(vec2 i, float per)
+{
+    vec2 w = i - per * floor(i / per);
+    return fract(sin(dot(w, vec2(127.1, 311.7)) + 1.3) * 43758.5453);
+}
+
+float cloudVN(vec2 p, float per)
+{
+    vec2 i = floor(p);
+    vec2 f = p - i;
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    return mix(mix(cloudLat(i, per), cloudLat(i + vec2(1.0, 0.0), per), u.x),
+               mix(cloudLat(i + vec2(0.0, 1.0), per), cloudLat(i + vec2(1.0, 1.0), per), u.x), u.y);
+}
+
+float cloudShade(vec3 wp)
+{
+    // original frame: x, -z, plus the floating origin mod 1024
+    vec2 q = vec2(wp.x, -wp.z) + u_origin.xz + u_cloudP.xy;
+    float n = cloudVN(q / 256.0, 4.0) * 0.62 + cloudVN(q / 128.0 + vec2(3.7, 1.9), 8.0) * 0.38;
+    float open = smoothstep(110.0, 300.0, length(wp.xz - u_player.xz));
+    return 1.0 - u_cloudP.z * open * smoothstep(u_cloudP.w, u_cloudP.w + 0.09, n);
+}
+
+#endif

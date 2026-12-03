@@ -1,0 +1,6 @@
+<!-- The sun's visibility for the lens (scripts/fx/Lens.lua): an auxiliary view into a Lua-owned 1x1 RGBA16F texture,
+     drawn before the main view each frame. No clear: Shaders/BLGL/Post/SunVis.shader blends (blend_mix, alpha 0.3) over
+     last frame's value, which is the original's frame-to-frame easing (09_post.js sunVis). -->
+<renderpath>
+    <command type="scenepass" pass="alpha" sort="backtofront" />
+</renderpath>

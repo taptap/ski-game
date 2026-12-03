@@ -1,0 +1,76 @@
+// CityLights.shaderinc - what the four city light shaders share (CityFace / CitySpot / CityBeam / CityGlow): the
+// original's cityLightSSL `lit` part (16_vista.js L795-L829). Every light is a piece of geometry standing where its
+// source stands, drawn additively over the sky at the far plane (scripts/sky/CityLights.lua).
+//
+// Records: the lights' data baked by tools/gen/gen_vista.js as float32 bytes in RGBA8 texels (`recs`, nearest); the
+// vertex buffer only carries (record, corner x, corner y) in POSITION. Define REC_W (texels a row) before including.
+// Frames: original frame, relative to the eye (x right, y up, downhill = -z); heights y measured from the deck's floor
+// in the records (minus C_DECK = relative to the eye).
+
+#ifndef SKI_CITYLIGHTS_SHADERINC
+#define SKI_CITYLIGHTS_SHADERINC
+
+#include "res://Shaders/lib/Globals.shaderinc"
+#include "res://Shaders/lib/Common.shaderinc"
+
+// the original's Tex.detail (B fbm, A white noise), mips, repeat
+uniform sampler2D detail : filter_linear_mipmap, repeat_enable;
+// the city panorama's nearest-tower distance, 16 bits in R (high) and G (low); never filtered
+uniform sampler2D city_z : filter_nearest, repeat_disable;
+// the lights' records (float32 bytes per texel)
+uniform sampler2D recs : filter_nearest, repeat_disable;
+
+uniform vec4 c_p;   // sun elevation, how much it is day (dk), twilight trim (ek), moon up 0/1   (glow: e, dk, level, time)
+uniform vec4 c_q;   // per kind (see each shader)
+uniform vec4 c_r;
+uniform vec4 c_s;
+
+// one pixel in radians; game time
+float pixAng() { return 2.0 * u_camBasis.x * u_res.w; }
+float skyTime() { return u_time.x; }
+
+#include "res://Shaders/lib/CityAir.shaderinc"
+
+float recF(int i)
+{
+    vec4 b = texelFetch(recs, ivec2(i % REC_W, i / REC_W), 0);
+    uvec4 u = uvec4(b * 255.0 + 0.5);
+    return uintBitsToFloat(u.x | (u.y << 8u) | (u.z << 16u) | (u.w << 24u));
+}
+vec4 rec4(int i) { return vec4(recF(i), recF(i + 1), recF(i + 2), recF(i + 3)); }
+
+// a point p (original frame, metres from the eye) to clip space; vp = PROJECTION_MATRIX * VIEW_MATRIX, cam =
+// CAMERA_POSITION_WORLD (built-ins are only visible inside vertex() / fragment(), so they are passed in)
+vec4 cproj(mat4 vp, vec3 cam, vec3 p) { return vp * vec4(cam + vec3(p.x, p.y, -p.z), 1.0); }
+// on the far plane (behind everything the scene drew, in front of the sky); see farZ (CityAir.shaderinc)
+vec4 farClip(vec4 c, mat4 proj) { return vec4(c.xy, c.w * farZ(proj), c.w); }
+
+// The direction a pixel looks in (the original's pixDir) reaches the fragment stage as a varying: each vertex sends
+// the view ray through its own final clip position (INV_PROJECTION_MATRIX at a fixed NDC depth, so the ray is linear in
+// NDC) multiplied by its clip w; perspective-correct interpolation then yields that ray / (interpolated 1/w), whose
+// direction is exactly the pixel's. (INV_PROJECTION_MATRIX is not usable in fragment helpers on D3D11.) The vertex
+// stages write:
+//     vec4 rq = INV_PROJECTION_MATRIX * vec4(cf.xy / cf.w, 0.5, 1.0);
+//     vec3 rw = (INV_VIEW_MATRIX * vec4(rq.xyz / rq.w, 0.0)).xyz;
+//     v_ray = vec4(vec3(rw.x, rw.y, -rw.z) * cf.w, <spare>);
+// and the fragment stage reads d = normalize(v_ray.xyz) (original frame).
+// In vertex() `INV_PROJECTION_MATRIX * v` is a plain multiply by the inverse of PROJECTION_MATRIX (bgfx u_invProj), so
+// this ray is exact and NOT y-mirrored: Dev/RayCheck.shader (VistaView -raycheck=1) finds it within 0.1 px of the
+// SCREEN_UV ray everywhere on the glow quad. The y "mirror" the clouds port met is fragment()-only: there the engine
+// lowers it to SurfaceGodotInvProjectionMul, which takes Godot NDC (xy = SCREEN_UV * 2 - 1, i.e. y DOWN on D3D11; z =
+// depth) and flips y itself (docs/port/verify-fixes.md section 2).
+
+// how far off the nearest tower stands there (open sky counts as beyond them all)
+float cityZ(vec2 uv)
+{
+    vec4 z = textureLod(city_z, uv, 0.0);
+    return CITY_NEAR + (floor(z.x * 255.0 + 0.5) * 256.0 + floor(z.y * 255.0 + 0.5)) * 0.0976577;
+}
+// how much of the pixel round uv is clear of towers nearer than r
+float cityOpen(vec2 uv, vec2 du, vec2 dv, float r)
+{
+    return 0.25 * (step(r, cityZ(uv + du * 0.125 + dv * 0.375)) + step(r, cityZ(uv - du * 0.375 + dv * 0.125))
+                 + step(r, cityZ(uv + du * 0.375 - dv * 0.125)) + step(r, cityZ(uv - du * 0.125 - dv * 0.375)));
+}
+
+#endif

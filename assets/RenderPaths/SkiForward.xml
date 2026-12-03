@@ -1,0 +1,63 @@
+<!-- Cold Smoke main render path: forward, derived from the engine's Res/EngineRes/RenderPaths/CEMap.xml (no SSAO).
+     Kept: clear, static mesh predraw, alpha-test pre-Z, opaque base + forward lights, postopaque, screenread (motion
+     blur / lens read the opaque scene here), alpha (particles, full-screen lens quads), postalpha, and the engine post
+     chain (GamePostProcess: auto exposure, UE bloom, tonemap LUT, vignette). Dropped: water, XRay, planar shadows,
+     highlight / focus-clip / inner-stroke passes (not used by the port).
+     Order inside the alpha pass is decided by material renderorder (docs/port/05 section 3.6).
+     Scene depth for hint_depth_texture: an R32F copy of the opaque depth made before the screen read and bound on
+     unit 1 for screenread and alpha. Binding the live depth_buffer there does not work on D3D11: it is still the bound
+     depth-stencil target of those passes, and D3D11 drops a shader view of a resource bound as a writable depth view,
+     so the shader read 0 (docs/port/engine-depth-bug.md; same pattern as CEMap's water background depth). -->
+<renderpath finalCopy="false" zPrepass="true" >
+    <rendertarget name="SceneDepthCopy" sizedivisor="1 1" format="r32f" />
+
+    <!-- clear color:fog depth:1.0 stencil:0 -->
+    <command type="clear" color="fog" depth="1.0" stencil="0" linkDepth="depth_buffer" />
+
+    <!-- static mesh predraw - resolve to framebuffer -->
+    <command type="staticmeshpredraw" pass="framebuffer" />
+
+    <!-- alphatest pre z-pass -->
+    <command type="scenepass" pass="depth" renderMask="2" highPriorityColorWrite="false" />
+
+    <!-- opaque -->
+    <command type="scenepass" pass="base" vertexlights="true" metadata="base" renderMask="1" />
+    <command type="forwardlights" pass="light" renderMask="1" />
+    <command type="scenepass" pass="outstroke" renderMask="7" />
+    <command type="scenepass" pass="postopaque" renderMask="1" />
+
+    <!-- no blend litalpha -->
+    <command type="scenepass" pass="alphanoblend" />
+
+    <!-- alphatest: color before screen read, so screen color and depth agree -->
+    <command type="scenepass" pass="base" vertexlights="true" metadata="base" renderMask="2" ignorePassResolve="true" highPriorityDepthTest="equal" />
+    <command type="forwardlights" pass="light" renderMask="2" ignorePassResolve="true" highPriorityDepthTest="equal" />
+
+    <!-- independent copy of the opaque depth for the passes below (see the header) -->
+    <command type="quad" tag="Scene Depth Copy" vs="ScreenSpace/CopyTexture" ps="ScreenSpace/CopyTexture"
+             psdefines="COPY_DEPTH HIGH_PRECISION_OUTPUT=1" resolvedepth="true" disableDepthStencilRT="true">
+        <input name="depth_buffer" semantic="DepthResolve" type="texture2d" />
+        <texture unit="0" name="depth_buffer" />
+        <output index="0" name="SceneDepthCopy" />
+    </command>
+
+    <!-- screen read (motion blur, chromatic fringe, lens water: one full-screen SurfaceShader quad) -->
+    <command type="scenepass" pass="screenread" sort="backtofront" renderMask="7" >
+        <texture unit="1" name="SceneDepthCopy" />
+    </command>
+
+    <!-- alphatest blend -->
+    <command type="scenepass" pass="alpha" vertexlights="true" sort="backtofront" metadata="alpha" renderMask="2" ignorePassResolve="true" highPriorityDepthTest="equal" />
+
+    <!-- alpha: clouds, particles, full-screen lens quads (scene depth from the copy on unit 1) -->
+    <command type="scenepass" pass="alpha" vertexlights="true" sort="backtofront" metadata="alpha" renderMask="4">
+        <texture unit="1" name="SceneDepthCopy" />
+    </command>
+    <command type="scenepass" pass="postalpha" sort="backtofront" renderMask="4" />
+
+    <!-- static mesh predraw - resolve to texture -->
+    <command type="staticmeshpredraw" pass="texture" />
+
+    <!-- postprocess -->
+    <postprocess name="EngineRes/PostProcess/GamePostProcess.xml" />
+</renderpath>

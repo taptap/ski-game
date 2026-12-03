@@ -1,0 +1,52 @@
+// SkyUniforms.shaderinc - the sky material's own parameters (the original's per-draw M.* of pipeSky, 05_sky.js
+// L53-L54, named m_<name>) and the helpers the sky's parts share. Written every frame by scripts/sky/SkyRenderer.lua
+// from SkyShow.uniforms (au p sd mo hi fr pa pb pc ab), Weather.sky (wa..wg), the nebula basis (nr nu nf) and the
+// cloud sea / night-colour state (cs ns).
+//
+// FRAME: unlike Globals.shaderinc, every direction and position here is in the ORIGINAL frame (x right, y up,
+// downhill = -z), as the original computes them; the sky shader converts its view ray and the Globals sun direction
+// to that frame (oDir / sunO) and then runs the original's code unchanged.
+
+#ifndef SKI_SKYUNIFORMS_SHADERINC
+#define SKI_SKYUNIFORMS_SHADERINC
+
+#include "res://Shaders/lib/SceneAtmo.shaderinc"
+
+uniform vec4 m_au;   // aurora: strength, lower edge (0.12 rad), drift, time
+uniform vec4 m_p;    // nebula by day, by night, polariser, nebula saturation
+uniform vec4 m_nr;   // nebula basis right xyz, 1/half          (SkyRenderer.nebulaBasis until the Nebula port)
+uniform vec4 m_nu;   // nebula basis up xyz, gain * nebShow     (0 while the nebula is not ported)
+uniform vec4 m_nf;   // nebula basis forward xyz (the axis the stars turn about), star share
+uniform vec4 m_sd;   // sun disc rgb (unhidden by the far skyline), 1 = sun / 0 = moon is the light
+uniform vec4 m_mo;   // moon direction xyz, moonVis
+uniform vec4 m_hi;   // sunHi rgb (8600 m up: cirrus, contrails), night
+uniform vec4 m_fr;   // sunFar rgb under the overcast, aircraft strobe
+uniform vec4 m_pa;   // airliner relative x, z, height above the eye, on
+uniform vec4 m_pb;   // airliner heading x, z, trail length laid, speed
+uniform vec4 m_pc;   // trail cut, wide glare (0.075), gibbous moon * night, 0
+uniform vec4 m_cs;   // cloud sea key blend f, offsets oA, oB, mountain mode (0 = Cold Smoke)  (cloud sea port)
+uniform vec4 m_ab;   // anti-solar: shadow edge height, Venus belt, earth shadow, sky brightness 8 deg up
+uniform vec4 m_ns;   // night sky colour step (NSKY), 1/bg size              (Vista / nebula ports)
+uniform vec4 m_wa;   // weather: the overcast's own light rgb, how much cloud
+uniform vec4 m_wb;   // the break by the sun: azimuth, elevation, radius, how clear
+uniform vec4 m_wc;   // the sun above the cloud rgb, the break's edge
+uniform vec4 m_wd;   // the flash: direction xyz, its light
+uniform vec4 m_we;   // the bolt: azimuth, top elevation, seed, its light
+uniform vec4 m_wf;   // the city's glow on the cloud's underside rgb, cityOut
+uniform vec4 m_wg;   // how far the wind has carried the cloud (x, y in its height), snow in the break, 0
+
+// the 512^2 tiling noise of the original (Tex.detail: B fbm height, RG its slopes, A white noise), mipmapped, repeat
+uniform sampler2D detail : filter_linear_mipmap, repeat_enable;
+
+// engine -> original frame (z flip)
+vec3 oDir(vec3 e) { return vec3(e.x, e.y, -e.z); }
+// toward the light (sun, or the moon at night), original frame; .w of u_sunDir is the horizon's milkiness
+vec3 sunO() { return oDir(u_sunDir.xyz); }
+// one pixel, in radians (2 tan(fovY / 2) / H: the original's 2.0 * U.camRight.w * U.res.w)
+float pixAng() { return 2.0 * u_camBasis.x * u_res.w; }
+// game time (s): the original's U.camPos.w (slows with the slow motion; never TIME)
+float skyTime() { return u_time.x; }
+// the clear-sky LUT seen toward d (original frame)
+vec3 skyLutO(vec3 d) { return textureLod(sky_lut, skyUV(d, sunO()), 0.0).rgb * u_skyP.x; }
+
+#endif

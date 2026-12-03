@@ -1,0 +1,152 @@
+// SkyClouds.shaderinc - what hangs in front of the sky: the high cirrus (combed ice fibres), an airliner's contrail and
+// the heavy snow's overcast with the break that drifts past the sun. Port of Cold Smoke's src/05_sky.js CIRRUS_SSL
+// L623-L650, CONTRAIL_SSL L415-L457 and src/05b_weather.js weatherSkySSL overcast() L327-L383 (bolt() belongs to the
+// Vista port). Directions in the original frame (SkyUniforms.shaderinc).
+
+#ifndef SKI_SKYCLOUDS_SHADERINC
+#define SKI_SKYCLOUDS_SHADERINC
+
+#include "res://Shaders/lib/SkyUniforms.shaderinc"
+
+// ---- high thin cloud: ice crystals combed out by the wind into long fibres. Returns (light toward the eye, opacity).
+vec4 cirrus(vec3 d, float mu)
+{
+    // a sheet far overhead, bent with the earth so it meets the horizon instead of running off to infinity
+    float t = 1.0 / (max(d.y, 0.0) + 0.10);
+    vec2 p = d.xz * t + vec2(-u_skyP.y * 1.1, -u_skyP.y * 0.3);   // (minus: the sheet drifts toward +x)
+    vec2 ax = vec2(0.86, 0.50);
+    vec2 q = vec2(dot(p, ax), dot(p, vec2(-ax.y, ax.x)));
+    vec2 wv = texture(detail, q * vec2(0.045, 0.09) + vec2(0.21, 0.63)).xy - 0.5;
+    float n1 = texture(detail, vec2(q.x * 0.022, q.y * 0.26) + wv * 0.055).z;
+    float n2 = texture(detail, vec2(q.x * 0.075, q.y * 0.80) + wv * 0.10 + vec2(0.37, 0.11)).z;
+    float sw = smoothstep(-0.55, 0.75, mu);
+    float cv = texture(detail, q * vec2(0.012, 0.030) + vec2(0.55, 0.20)).z;
+    float cov = smoothstep(mix(0.36, 0.40, sw), mix(0.78, 0.60, sw), cv);
+    // toward the sun a veil; away from it only the thickest ice shows, as fibres
+    float fib = n1 * 0.62 + n2 * 0.38 + 0.10 * cov;
+    float n3 = texture(detail, vec2(q.x * 0.16, q.y * 2.1) + wv * 0.16 + vec2(0.71, 0.43)).z;
+    float thr = mix(mix(0.25, 1.0, smoothstep(0.30, 0.85, n3)), 1.0, sw);
+    float a = cov * sq(smoothstep(mix(0.34, 0.36, sw), mix(0.86, 0.72, sw), fib)) * thr * smoothstep(0.015, 0.14, d.y)
+            * u_cloudP.z * mix(0.30, 0.62, sw);
+    // ice keeps the sun high up after the land has lost it: gold over the sun, pink over the band opposite
+    vec3 lit = m_hi.rgb * (0.55 + 3.2 * hg(mu, 0.75) + 0.6 * hg(mu, 0.25) + (1.0 + 2.2 * m_ab.y) * hg(-mu, 0.35))
+             + u_ambSky.rgb * 0.45;
+    // thin ice adds its own light and hides only a part of what is behind it
+    return vec4(lit * a, a * 0.45);
+}
+
+// ---- an airliner at cruise height and the trail of ice it draws (m_pa, m_pb, m_pc.x; m_hi = the light up there)
+vec4 contrail(vec3 d, float mu)
+{
+    vec4 res = vec4(0.0);
+    if (m_pa.w > 0.0 && d.y >= 0.012)
+    {
+        // the trail is a round tube of ice: what counts is how near the line of sight passes to its axis
+        vec3 u = vec3(m_pb.x, 0.0, m_pb.y);
+        vec3 P0 = vec3(m_pa.x, m_pa.z, m_pa.y);
+        float bq = dot(d, u);
+        float den = max(1.0 - bq * bq, 1e-4);
+        float dq = -dot(d, P0);
+        float eq = -dot(u, P0);
+        float rng = max((bq * eq - dq) / den, 1.0);               // how far along the line of sight
+        float along = -(eq - bq * dq) / den;                      // how far behind the aircraft (m)
+        float across = -dot(P0, normalize(cross(d, u)));
+        float px = rng * pixAng();                                // what one pixel spans up there (m)
+        vec3 light = m_hi.rgb * (0.55 + 3.0 * hg(mu, 0.72) + 0.5 * hg(mu, 0.2)) + u_ambSky.rgb * 0.6;
+        float a = 0.0;
+        if (along > 40.0 + m_pc.x && along < m_pb.z && abs(across) < 2500.0)
+        {
+            float age = along / m_pb.w;                           // seconds since the aircraft was here
+            // the wake rolls the trail into slow waves, and wind aloft shears it out of true
+            vec4 wob = textureLod(detail, vec2(along / 9000.0, 0.37), 0.0);
+            across += (wob.x - 0.5) * 2.6 * age + 12.0 * sin(along / 75.0 + wob.z * 6.0) * smoothstep(15.0, 80.0, age);
+            // two engines' trails that spread and run together within seconds
+            float sep = 15.0 * exp(-age / 9.0);
+            vec4 n = textureLod(detail, vec2(along / 26000.0, 0.81), 0.0);
+            float w = (9.0 + 1.5 * age) * (0.7 + 0.6 * n.x);
+            float we = max(w, 0.9 * px);
+            float g = 0.5 * (exp(-sq((across - sep) / we)) + exp(-sq((across + sep) / we))) * (w / we)
+                    * mix(1.0, 2.0, exp(-age / 9.0));
+            // the edges curl into the wake's slow lobes, and whole stretches thin away where the air is dry
+            float lobe = textureLod(detail, vec2(along / 3400.0, across / max(we, 1.0) * 0.11 + 0.5),
+                                    log2(max(px / 6.6, 1.0))).z;
+            float brk = mix(1.0, (0.25 + 1.25 * smoothstep(0.25, 0.70, n.z)) * (0.6 + 0.8 * lobe),
+                            smoothstep(20.0, 140.0, age));
+            // looked at along its length there is more of it in the way
+            a = 1.0 - exp(-1.5 * g * brk * exp(-age / 27.0) * smoothstep(40.0, 320.0, along - m_pc.x)
+                          * sstep(m_pb.z, m_pb.z * 0.72, along) / max(sqrt(den), 0.3));
+        }
+        a *= smoothstep(0.012, 0.06, d.y);
+        vec3 c = light * a;
+        // the aircraft itself: a fleck of sunlit metal by day, its strobes after dark
+        float rh = m_pa.z / d.y;
+        float pxh = rh * pixAng();
+        float dr = length(d * rh - P0) / max(pxh * 0.9, 22.0);
+        if (dr < 3.0)
+        {
+            float k = exp(-dr * dr) * min(1.0, 22.0 / (pxh * 0.9)) * smoothstep(0.012, 0.05, d.y);
+            c += (m_hi.rgb * 2.6 + vec3(1.0, 0.96, 0.9) * (m_fr.w * 30.0 * m_hi.w) + u_ambSky.rgb) * k;
+        }
+        res = vec4(c, a);
+    }
+    return res;
+}
+
+// ---- the overcast of heavy snow, over everything above the horizon (m_wa..m_wg from Weather.globals)
+float wxAng(vec3 a, vec3 b) { return acos(clamp(dot(a, b), -1.0, 1.0)); }
+
+vec3 overcast(vec3 d, float mu, vec3 colIn)
+{
+    vec3 res = colIn;
+    if (m_wa.w >= 0.002)
+    {
+        // its underside, as a plane over the eye: what lies farther off is seen flatter and its detail packs closer
+        float hy = max(d.y, 0.0) + 0.07;
+        vec2 p = d.xz / hy;
+        float px = pixAng() / (hy * hy);
+        vec2 q = p * 0.30 - m_wg.xy;
+        float l1 = clamp(log2(px * 0.30 * 0.09 * 512.0), 0.0, 7.0);
+        float n1 = textureLod(detail, q * 0.09 + vec2(0.13, 0.57), l1).z;
+        float n2 = textureLod(detail, q * 0.31 + vec2(0.71, 0.23) + m_wg.yx * 0.11, l1 + 1.78).z;
+        float n3 = textureLod(detail, q * 1.05 + vec2(0.37, 0.91), l1 + 3.54).z;
+        // (low toward the horizon the deck is seen edge-on: its fine detail is softened there)
+        float soft = smoothstep(0.0, 0.2, d.y);
+        float n = sat(0.5 + (n1 - 0.5) * 1.5 + ((n2 - 0.5) * 0.8 + (n3 - 0.5) * 0.35) * mix(0.35, 1.0, soft));
+        // the clouds come in from their thickest parts, and the break drifts past the sun with a ragged edge
+        float kc = m_wa.w;
+        float c0 = 1.05 - 1.35 * kc;
+        float cov = smoothstep(c0, c0 + mix(0.75, 0.25, kc) * mix(2.2, 1.0, soft), n + 0.35 * kc);
+        float toSun = acos(clamp(mu, -1.0, 1.0));
+        // (a tear, not a porthole: three times longer along the drift than across it)
+        float el = asin(clamp(d.y, -1.0, 1.0));
+        float dz = atan(d.x, -d.z) - m_wb.x;
+        dz = atan(sin(dz), cos(dz));
+        vec2 lc = vec2(dz * cos(el), (el - m_wb.y) * 3.0);
+        float ra = textureLod(detail, vec2(dz, el) * 1.9 + vec2(0.29, 0.61) + m_wg.xy * 0.02, 0.0).z;
+        float rb = textureLod(detail, vec2(dz, el) * 6.1 + vec2(0.83, 0.17), 0.0).z;
+        float rag = ((ra - 0.5) * 1.3 + (rb - 0.5) * 0.6 + (n - 0.5) * 0.4) * m_wb.z * smoothstep(0.03, 0.15, toSun);
+        float hole = m_wb.w * sstep(m_wb.z + m_wc.w, m_wb.z - m_wc.w, length(lc) + rag);
+        // (thickest in front of the sun unless a break is there; snow in the break too: a hazed blue, never deep sky)
+        float tau = max(cov * (5.5 + 8.0 * n + 7.0 * (1.0 - smoothstep(0.03, 0.15, toSun))) * (1.0 - hole), m_wg.z);
+        // (thick cloud lets nothing of the sky above through: no stars, nebula or moon)
+        float T = exp(-tau - 2.0 * kc * max(tau - 2.0, 0.0));
+        // its light: darker where thicker; the sun soaking through the thin parts (silver lining); the city's glow
+        // underneath at night; a flash lighting it from inside
+        vec3 c = m_wa.rgb * (1.42 - 0.5 * n) * (0.88 + 0.12 * smoothstep(0.0, 0.4, d.y));
+        c *= mix(1.6, 1.0, sat(tau / 4.0));
+        c = mix(max(c, luma(colIn) * vec3(0.97, 0.99, 1.03) * 0.92), c, smoothstep(0.35, 0.85, kc));
+        vec3 sg = mix(m_wc.rgb, vec3(luma(m_wc.rgb)), 0.35)
+                * (hg(mu, 0.75) * (0.02 + 0.17 * (1.0 - smoothstep(0.0, 7.0, tau)) * (1.0 - 0.75 * hole)) + 0.008);
+        c += sg * min(1.0, 2.0 * luma(m_wa.rgb) / max(luma(sg), 1e-6));
+        float az = atan(d.x, -d.z) - 0.14000;                      // Vista.cityAz
+        c += m_wf.rgb * ((0.06 + exp(-abs(atan(sin(az), cos(az))) / 0.45)) * (0.15 + (1.0 - smoothstep(0.0, 0.35, d.y))));
+        c += vec3(0.78, 0.86, 1.0) * (m_wd.w * (0.7 + 2.6 * exp(-sq(wxAng(d, m_wd.xyz)) / 0.10)) * (0.6 + 0.8 * n));
+        // what shows through a break: the disc, but the sky's wide glare held to a few times the overcast
+        vec3 cin = mix(colIn, mix(min(colIn, vec3(luma(m_wa.rgb) * 4.0)), colIn, 1.0 - smoothstep(0.008, 0.03, toSun)),
+                       smoothstep(0.3, 0.8, kc));
+        res = cin * T + c * (1.0 - T);
+    }
+    return res;
+}
+
+#endif

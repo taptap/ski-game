@@ -1,0 +1,46 @@
+// SpraySunTau.shaderinc - how much thrown snow lies between a point and the sun (Cold Smoke src/02_shaderlib.js
+// SL.sprayTau). The spray draws its puffs from the sun into a 512^2 map of (optical depth, and its first two moments
+// along the light); a point inside the cloud is shadowed only by the part on its sunward side (a lit face and a shaded
+// face, a soft see-through shadow on the slope). Owner: scripts/fx/Spray.lua.
+//
+// Use (any material): #include this file (it costs one sampler, `spray_sun`), call
+//   Spray.bindSunTau(material) once from Lua (binds the map; sets u_sprayOn and the sun-space rows every frame);
+// then sprayTau(p, lift) with p in the ORIGINAL render frame (engine (x, y, z) -> (x, y, -z)); the terrain's shadow
+// term is multiplied by exp(-0.9 * sprayTau(wp, 0.0)) as in 04_terrain.js. Needs Globals.shaderinc (u_sprayT).
+
+#ifndef SKI_SPRAYSUNTAU_SHADERINC
+#define SKI_SPRAYSUNTAU_SHADERINC
+
+#include "res://Shaders/lib/Globals.shaderinc"
+
+uniform highp sampler2D spray_sun : filter_linear, repeat_disable;
+uniform vec4 u_spraySunX;    // rows of the original's shadow matrix U.shadowVP (ortho along the sun, 62 m box),
+uniform vec4 u_spraySunY;    //   original render frame: sp = (dot(X.xyz, p) + X.w, ...)
+uniform vec4 u_spraySunZ;
+uniform vec4 u_sprayOn;      // x: 1 once Spray.bindSunTau has bound the map (0: sprayTau() is 0)
+
+vec3 spraySunSpace(vec3 p)
+{
+    return vec3(dot(u_spraySunX.xyz, p) + u_spraySunX.w, dot(u_spraySunY.xyz, p) + u_spraySunY.w,
+                dot(u_spraySunZ.xyz, p) + u_spraySunZ.w);
+}
+float sprayTau(vec3 wp, float lift)
+{
+    float r = 0.0;
+    vec3 sp = spraySunSpace(wp);
+    vec2 q = sp.xy * u_sprayT.x - u_sprayT.yz;
+    if (u_sprayOn.x > 0.5 && max(abs(q.x), abs(q.y)) < 0.97)
+    {
+        vec4 m = textureLod(spray_sun, vec2(q.x * 0.5 + 0.5, 0.5 - q.y * 0.5), 0.0);
+        if (m.x >= 0.002)
+        {
+            float zr = (sp.z - u_sprayT.w) * 1199.0 - lift;
+            float mu = m.y / m.x;
+            float sg = sqrt(max(m.z / m.x - mu * mu, 0.0)) + 0.07;
+            r = m.x * smoothstep(-1.7, 1.7, (zr - mu) / sg);
+        }
+    }
+    return r;
+}
+
+#endif

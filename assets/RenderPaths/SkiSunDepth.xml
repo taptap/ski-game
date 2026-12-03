@@ -1,0 +1,10 @@
+<!-- The sun's depth map for the self-written effects (scripts/render/SunDepth.lua, decision D3-A): an auxiliary view
+     with an orthographic camera along the light draws the shadow casters' "shadow" pass (depth only, the same pass and
+     alpha scissor the engine's cascades use) into a depth-stencil texture linked to a small dummy colour target.
+     Effects sample that depth texture later in the frame (assets/Shaders/lib/SkiShadow.shaderinc); it is not bound as a
+     depth target there, so the D3D11 read-while-bound hazard of docs/port/engine-depth-bug.md does not apply.
+     Orthographic cameras do not use reverse-Z: the stored depth is (distance along the light) / far. -->
+<renderpath>
+    <command type="clear" color="1 1 1 1" depth="1.0" />
+    <command type="scenepass" pass="shadow" />
+</renderpath>

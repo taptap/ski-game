@@ -1,0 +1,189 @@
+// Common.shaderinc - shared shader helpers for the Cold Smoke port (original: src/02_shaderlib.js SL.hash, SL.noise,
+// parts of SL.common). Include with:  #include "res://Shaders/lib/Common.shaderinc"
+//
+// Bit-exactness: every integer hash here works on uint with wrap-around multiplication, which GLSL, HLSL, MSL and WGSL
+// all define the same way. scripts/dev/render/TestHash.lua checks them against core/MathUtil.lua on the GPU
+// (compute + buffer read-back). Never pass the integers through a uniform: engine integer uniforms travel as floats
+// (exact only up to 2^24); derive them in the shader (VERTEX_ID, floor of a position, ...) as the original does.
+//
+// Screen conventions (verified on D3D11, docs/port/verify-render.md check 1e): the original's uv has its origin at the
+// top-left of the picture with y down, and NDC y up. The helpers at the bottom convert between them.
+
+#ifndef SKI_COMMON_SHADERINC
+#define SKI_COMMON_SHADERINC
+
+const float SKI_PI = 3.14159265;
+
+// ---------------------------------------------------------------- small math (SL.common)
+
+float sat(float x) { return clamp(x, 0.0, 1.0); }
+vec2 sat2(vec2 x) { return clamp(x, vec2(0.0), vec2(1.0)); }
+vec3 sat3(vec3 x) { return clamp(x, vec3(0.0), vec3(1.0)); }
+vec4 sat4(vec4 x) { return clamp(x, vec4(0.0), vec4(1.0)); }
+float sq(float x) { return x * x; }
+// Rec.709 luma, as the original's luma()
+float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+float remap(float x, float a, float b) { return sat((x - a) / (b - a)); }
+
+// Safe smoothstep: the original relies on WebGL/WebGPU evaluating smoothstep(a, b, x) as t = clamp((x - a) / (b - a))
+// also when a > b (falling edges such as smoothstep(r, r - aa, d)). GLSL/HLSL leave a >= b undefined, so every
+// smoothstep of the original whose edges may be reversed is ported as sstep. a == b gives a hard step at a.
+float sstep(float a, float b, float x)
+{
+    float d = b - a;
+    float t = abs(d) > 1e-30 ? sat((x - a) / d) : step(a, x);
+    return t * t * (3.0 - 2.0 * t);
+}
+vec2 sstep2(vec2 a, vec2 b, vec2 x) { return vec2(sstep(a.x, b.x, x.x), sstep(a.y, b.y, x.y)); }
+vec3 sstep3(vec3 a, vec3 b, vec3 x) { return vec3(sstep(a.x, b.x, x.x), sstep(a.y, b.y, x.y), sstep(a.z, b.z, x.z)); }
+
+// Henyey-Greenstein phase, already divided by 4 pi (the original multiplies by 12.566 where it wants it back)
+float hg(float c, float g)
+{
+    float g2 = g * g;
+    return (1.0 - g2) / (12.566 * pow(max(1.0 + g2 - 2.0 * g * c, 1e-4), 1.5));
+}
+
+// ---------------------------------------------------------------- PCG hash family (SL.hash, the original's GPU hash)
+
+uint pcg(uint v)
+{
+    uint x = v * 747796405u + 2891336453u;
+    uint w = ((x >> ((x >> 28u) + 4u)) ^ x) * 277803737u;
+    return (w >> 22u) ^ w;
+}
+// top 24 bits as a float in [0, 1)
+float u2f(uint h) { return float(h >> 8u) * (1.0 / 16777216.0); }
+// u32(i32(floor(x))): the bit pattern of the signed lattice index
+uint lat(float x) { return uint(int(floor(x))); }
+float hash11(float x) { return u2f(pcg(lat(x))); }
+float hash21(vec2 p) { return u2f(pcg(lat(p.x) + pcg(lat(p.y)))); }
+float hash31(vec3 p) { return u2f(pcg(lat(p.x) + pcg(lat(p.y) + pcg(lat(p.z))))); }
+vec2 hash22(vec2 p)
+{
+    uint h = pcg(lat(p.x) + pcg(lat(p.y)));
+    return vec2(u2f(h), u2f(pcg(h)));
+}
+vec3 hash33(vec3 p)
+{
+    uint h = pcg(lat(p.x) + pcg(lat(p.y) + pcg(lat(p.z))));
+    uint h2 = pcg(h);
+    return vec3(u2f(h), u2f(h2), u2f(pcg(h2)));
+}
+float hashu(uint n) { return u2f(pcg(n)); }
+vec3 hashu3(uint n)
+{
+    uint a = pcg(n);
+    uint b = pcg(a);
+    return vec3(u2f(a), u2f(b), u2f(pcg(b)));
+}
+
+// ---------------------------------------------------------------- lowbias32 family (the original's CPU hash, 00_util.js)
+// Bit-identical to core/MathUtil.lua hashU / hash2U / hash3U (and to the original's wHash in 11b_wind.js). Use these where
+// a shader must reproduce what Lua computes (wind streams, anything also evaluated on the CPU).
+
+uint hashU(uint v)
+{
+    uint x = v;
+    x = x ^ (x >> 16u);
+    x = x * 2146121005u;   // 0x7feb352d
+    x = x ^ (x >> 15u);
+    x = x * 2221713035u;   // 0x846ca68b
+    x = x ^ (x >> 16u);
+    return x;
+}
+uint hash2U(uint x, uint y) { return hashU(x + hashU(y) * 2654435761u); }            // 0x9e3779b1
+uint hash3U(uint x, uint y, uint z) { return hashU(x + hash2U(y, z) * 2654435761u); }
+// MathUtil.hash1/2/3 (h / 2^32). Equal to the Lua value rounded to float32 (MathUtil.f32).
+float hashF1(uint x) { return float(hashU(x)) * (1.0 / 4294967296.0); }
+float hashF2(uint x, uint y) { return float(hash2U(x, y)) * (1.0 / 4294967296.0); }
+float hashF3(uint x, uint y, uint z) { return float(hash3U(x, y, z)) * (1.0 / 4294967296.0); }
+
+// ---------------------------------------------------------------- integer-lattice value noise (SL.noise), range [0, 1]
+
+float vnoise2(vec2 p)
+{
+    vec2 i = floor(p);
+    vec2 f = p - i;
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    return mix(mix(hash21(i), hash21(i + vec2(1.0, 0.0)), u.x),
+               mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), u.x), u.y);
+}
+float vnoise3(vec3 p)
+{
+    vec3 i = floor(p);
+    vec3 f = p - i;
+    vec3 u = f * f * (3.0 - 2.0 * f);
+    float a = mix(mix(hash31(i), hash31(i + vec3(1.0, 0.0, 0.0)), u.x),
+                  mix(hash31(i + vec3(0.0, 1.0, 0.0)), hash31(i + vec3(1.0, 1.0, 0.0)), u.x), u.y);
+    float b = mix(mix(hash31(i + vec3(0.0, 0.0, 1.0)), hash31(i + vec3(1.0, 0.0, 1.0)), u.x),
+                  mix(hash31(i + vec3(0.0, 1.0, 1.0)), hash31(i + vec3(1.0, 1.0, 1.0)), u.x), u.y);
+    return mix(a, b, u.z);
+}
+float fbm2(vec2 p)
+{
+    vec2 q = p;
+    float a = 0.5;
+    float s = 0.0;
+    for (int i = 0; i < 5; i++)
+    {
+        s += a * vnoise2(q);
+        q = q * 2.03 + vec2(17.1, 9.2);
+        a *= 0.5;
+    }
+    return s / 0.96875;
+}
+float fbm3(vec3 p)
+{
+    vec3 q = p;
+    float a = 0.5;
+    float s = 0.0;
+    for (int i = 0; i < 5; i++)
+    {
+        s += a * vnoise3(q);
+        q = q * 2.03 + vec3(17.1, 9.2, 5.4);
+        a *= 0.5;
+    }
+    return s / 0.96875;
+}
+float fbm3n(vec3 p, int n)
+{
+    vec3 q = p;
+    float a = 0.5;
+    float s = 0.0;
+    float w = 0.0;
+    for (int i = 0; i < n; i++)
+    {
+        s += a * vnoise3(q);
+        w += a;
+        q = q * 2.03 + vec3(17.1, 9.2, 5.4);
+        a *= 0.5;
+    }
+    return s / w;
+}
+
+// ---------------------------------------------------------------- screen helpers
+// The original: uv origin top-left, y down; NDC y up; FS v.clip = gl_FragCoord with y from the top.
+// UrhoX on D3D11 (check 1e): SCREEN_UV has its origin top-left with y down, the same as the original's uv; FRAGCOORD.xy
+// is in pixels from the top-left. POSITION / PROJECTION_MATRIX use NDC y up. So the original's conversions carry over:
+vec2 ndcToUv(vec2 ndc) { return vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5); }
+vec2 uvToNdc(vec2 uv) { return vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0); }
+// a clip-space position to the original's uv (top-left origin)
+vec2 clipToUv(vec4 clip) { return ndcToUv(clip.xy / clip.w); }
+
+// Far-placed layers (the original's "clip z = w, depth lequal": the vista band, the city lights, the cumulus): the
+// clip z / w of a point straight ahead at view depth 0.98 * far, from the projection itself, so it is right for every
+// depth convention (reversed Z or not, [0, 1] or [-1, 1]) and every near plane. Use POSITION = vec4(c.xy, c.w * z,
+// c.w): one plane behind everything the scene draws (terrain ends ~6 km out, far = 14 km) and in front of the far
+// plane, constant over the primitive. proj = PROJECTION_MATRIX (built-ins are not visible in helpers), far = the
+// camera's far distance (u_camBasis.w). Engine view space looks along +z. (docs/port/verify-fixes.md section 3)
+float farNdcZ(mat4 proj, float far)
+{
+    vec4 q = proj * vec4(0.0, 0.0, 0.98 * max(far, 1.0), 1.0);
+    return q.z / q.w;
+}
+
+// Interleaved gradient noise (SL.tonemap ign), for dithering
+float ign(vec2 p) { return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))); }
+
+#endif

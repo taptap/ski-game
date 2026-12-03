@@ -1,0 +1,38 @@
+// Globals.shaderinc - the per-frame shared shader parameters of the Cold Smoke port (the original's global uniform block
+// U, 02_shaderlib.js:2-28, minus what the engine provides as built-ins: VIEW_MATRIX, PROJECTION_MATRIX,
+// INV_PROJECTION_MATRIX, CAMERA_POSITION_WORLD, VIEWPORT_SIZE). Written every frame by scripts/render/Globals.lua to
+// every registered material; a material must call Globals.register(material) to receive them.
+// Include with:  #include "res://Shaders/lib/Globals.shaderinc"
+//
+// Frames: positions and directions are in ENGINE space (left-handed, +Z forward; render space = original frame minus
+// the floating origin, z negated). To get the original frame back: orig.x = P.x + u_origin.x, orig.y = P.y + u_origin.y,
+// orig.z = -P.z + u_origin.z (u_origin = origin mod 1024, enough for periodic noise).
+
+#ifndef SKI_GLOBALS_SHADERINC
+#define SKI_GLOBALS_SHADERINC
+
+uniform vec4 u_time;      // x game time s (slows in slow motion; use instead of TIME), y game dt, z frame counter, w real time
+uniform vec4 u_camBasis;  // x tan(fovY / 2), y aspect, z near, w far (original camRight.w / camUp.w / camFwd.w)
+uniform vec4 u_origin;    // xyz floating origin mod 1024 (original frame), w frame counter
+uniform vec4 u_res;       // w, h, 1/w, 1/h of the scene target
+uniform mat4 u_prevView;  // previous frame's view matrix, compensated for origin shifts: PROJECTION_MATRIX * (u_prevView * p)
+uniform vec4 u_sunDir;    // xyz toward the light (sun or moon), engine space; w horizon milkiness (Sky.milk)
+uniform vec4 u_sunCol;    // rgb light radiance at the ground; w disc intensity (260)
+uniform vec4 u_ambSky;    // rgb sky irradiance from above; w exposure
+uniform vec4 u_ambGnd;    // rgb bounce from below; w blowing snow (drift)
+uniform vec4 u_twi;       // rgb twilight band light; w overcast mix (05b_weather)
+uniform vec4 u_fogA;      // x density, y height falloff (1/900), z fog reference height (engine y), w far fade (9000)
+uniform vec4 u_misc;      // x speed m/s, y lean -1..1, z dt, w shadow range (62)
+uniform vec4 u_wind;      // xyz wind velocity (engine space), w gust phase
+uniform vec4 u_player;    // xyz skier position (engine space), w airborne 0/1
+uniform vec4 u_sunScr;    // xy sun position in uv (top-left origin), z in front 0/1, w sun elevation (rad)
+uniform vec4 u_fx;        // x diamond dust, y sparkle gain, z nebula gain, w snow micro-shadow amount
+uniform vec4 u_skyP;      // x sky LUT exposure scale, y cloud drift, z city lights, w stars
+uniform vec4 u_dof;       // x focus distance, y aperture px, z max CoC px, w shutter s
+uniform vec4 u_cloudP;    // xy cloud-shadow drift (m, mod 1024), z darkness, w coverage threshold
+uniform vec4 u_sprayT;    // thrown-snow sun depth map window: x scale, yz offset, w skier light depth
+uniform vec4 u_lamp;      // headlamp: xyz position (engine space), w strength (0 = off)
+uniform vec4 u_lampDir;   // xyz direction (engine space), w tree grain held still 0/1
+uniform vec4 u_eye;       // xy image-centre offset (always 0 here), zw spare
+
+#endif

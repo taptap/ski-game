@@ -1,0 +1,930 @@
+// CourseGpu.shaderinc - the course's per-point evaluation on the GPU: Course.height (with its cell detail skipping),
+// treeDensity, mountain, rockAt and nearTree's trunk AO, i.e. the four channels of a clip texel
+// (scripts/terrain/Clipmap.lua texelLua). A line-by-line port of scripts/core/CourseHeight.lua plus the keyed noise,
+// lanes (edgeE) and chunk lookup (at) of scripts/core/Course.lua. The Lua stays the reference (the physics uses it);
+// scripts/dev/terrain/TestGpuHeight.lua compares the two.
+//
+// Data (scripts/terrain/CourseGpu.lua writes it, CourseGpu.bind() binds it to a ComputeDispatch):
+//   cg_keys   uint[]   the seed's keyed-noise constants, index CGK_*
+//   cg_chunk  vec4[]   per-metre chunk fields: 16 slots (slot = ci & 15) of 2049 metres x 5 vec4; field 0 is
+//                      baseY + 0.36 s (the height above the reference plane), the 19 others the Lua float32 values
+//   cg_tab    vec4[]   segments + their lane lists, feature buckets + features; s relative to the table base SB
+//
+// Precision: a point is an exact integer q in half-metres plus a remainder r in metres (0 <= r < 0.5; 0 for every
+// clip texel). Every noise input x / k + b of the Lua is written as the integer ratio (a q + b') / d and split by an
+// integer floor division (cgMap), so lattice indices are exact at any distance from 0 and only the fraction is a
+// float. The strata sines use (x +- z) mod 1024 m in integers. Heights are relative to the reference plane
+// (h - 0.36 z), as the clip atlas stores them, so km-sized values never enter float32 arithmetic.
+
+#ifndef SKI_COURSE_GPU_SHADERINC
+#define SKI_COURSE_GPU_SHADERINC
+
+#include "res://Shaders/lib/Common.shaderinc"
+
+readonly buffer uint cg_keys[];
+readonly buffer vec4 cg_chunk[];
+readonly buffer vec4 cg_tab[];
+uniform vec4 cg_tab0;   // x table base SB (metres, integer), y segment count, z first bucket (SB / 32), w bucket count
+uniform vec4 cg_tab1;   // x first lane record, y first bucket record (vec4 indices), z Course.mogK, w Course.rockCap
+uniform vec4 cg_tab2;   // x Course.isl
+
+const int CGK_KEYU = 0;
+const int CGK_KZU = 1;
+const int CGK_ZLANE = 2;
+const int CGK_Z1_9 = 3;
+const int CGK_Z1_41 = 4;
+const int CGK_Z1_81 = 5;
+const int CGK_Z1_82 = 6;
+const int CGK_Z1_MOG = 8;
+const int CGK_Z1_ISL = 9;
+const int CGK_Z2_3 = 10;
+const int CGK_Z2_4 = 11;
+const int CGK_Z2_5 = 12;
+const int CGK_Z2_6 = 13;
+const int CGK_Z2_21 = 14;
+const int CGK_Z2_22 = 15;
+const int CGK_Z2_23 = 16;
+const int CGK_Z2_24 = 17;
+const int CGK_Z2_26 = 18;
+const int CGK_Z2_27 = 19;
+const int CGK_Z2_28 = 20;
+const int CGK_Z2_29 = 21;
+const int CGK_Z2_30 = 22;
+const int CGK_Z2_71 = 23;
+const int CGK_Z2_72 = 24;
+const int CGK_Z2_73 = 25;
+const int CGK_Z2_74 = 26;
+const int CGK_Z2_75 = 27;
+const int CGK_Z2_76 = 28;
+const int CGK_Z2_79 = 29;
+const int CGK_G1213 = 30;
+const int CGK_G911 = 31;
+const int CGK_G577 = 32;
+const int CGK_G353 = 33;
+
+const float CG_PI = 3.14159265358979;
+const float CG_TAU = 6.28318530717959;
+const float CG_U2F = 2.3283064365386963e-10;   // 1 / 2^32
+const uint CG_PHI = 2654435761u;                // 0x9e3779b1
+const int CG_CH = 2048;                         // metres per chunk
+const float CG_APRON = 36.0;
+const float CG_UF = 0.1;
+const float CG_UW = 1.6;
+// the mogul field (CourseHeight.lua MOGF.b; its L = 5.6 is the ratio 5 / 56 in cgMogul)
+const float CG_M_W = 5.0;
+const float CG_M_H = 0.58;
+const float CG_M_B0 = 0.65;
+const float CG_M_B1 = 0.7;
+const float CG_M_Q = 0.58;
+const float CG_M_R = 0.7;
+const float CG_M_J = 0.22;
+
+// ---------------------------------------------------------------- small helpers
+
+// MathUtil.smooth (edges may be reversed)
+float cgSm(float a, float b, float x)
+{
+    float t = clamp((x - a) / (b - a), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+// floor(a / b) and the matching remainder for b > 0, using only non-negative integer division
+int cgFloorDiv(int a, int b)
+{
+    if (a >= 0) { return a / b; }
+    return -((-a + b - 1) / b);
+}
+int cgFloorMod(int a, int b) { return a - cgFloorDiv(a, b) * b; }
+
+// t = (a q + b) / d + 2 a r / d (q integer half-metres, r metres): lattice index i = floor(t) and fraction f
+void cgMap(int q, float r, int a, int b, int d, out int i, out float f)
+{
+    int n = a * q + b;
+    int fi = cgFloorDiv(n, d);
+    float t = float(n - fi * d) / float(d) + float(2 * a) * r / float(d);
+    float fl = floor(t);
+    i = fi + int(fl);
+    f = t - fl;
+}
+
+// ---------------------------------------------------------------- keyed noise (Course.lua vn1z / vn2z / hash2U)
+
+float cgVn1(int i, float f, uint z)
+{
+    float u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    float a = float(hashU(uint(i) + z)) * CG_U2F;
+    float b = float(hashU(uint(i + 1) + z)) * CG_U2F;
+    return (a + (b - a) * u) * 2.0 - 1.0;
+}
+
+float cgVn2(int ix, float fx, int iy, float fy, uint z)
+{
+    float ux = fx * fx * fx * (fx * (fx * 6.0 - 15.0) + 10.0);
+    float uy = fy * fy * fy * (fy * (fy * 6.0 - 15.0) + 10.0);
+    uint r0 = hashU(uint(iy) + z) * CG_PHI;
+    uint r1 = hashU(uint(iy + 1) + z) * CG_PHI;
+    float a = float(hashU(uint(ix) + r0)) * CG_U2F;
+    float b = float(hashU(uint(ix + 1) + r0)) * CG_U2F;
+    float c = float(hashU(uint(ix) + r1)) * CG_U2F;
+    float d = float(hashU(uint(ix + 1) + r1)) * CG_U2F;
+    float ab = a + (b - a) * ux;
+    float cd = c + (d - c) * ux;
+    return (ab + (cd - ab) * uy) * 2.0 - 1.0;
+}
+
+// vn1z of the 1D input (a qa + ba) / da
+float cgN1(int qa, float ra, int aa, int ba, int da, uint z)
+{
+    int i;
+    float f;
+    cgMap(qa, ra, aa, ba, da, i, f);
+    return cgVn1(i, f, z);
+}
+
+// vn2z of the inputs (aa qa + ba) / da and (ab qb + bb) / db
+float cgN2(int qa, float ra, int aa, int ba, int da, int qb, float rb, int ab, int bb, int db, uint z)
+{
+    int ix;
+    int iy;
+    float fx;
+    float fy;
+    cgMap(qa, ra, aa, ba, da, ix, fx);
+    cgMap(qb, rb, ab, bb, db, iy, fy);
+    return cgVn2(ix, fx, iy, fy, z);
+}
+
+// the course's keyed hash2U(a, b) = h2U(a + KEY, b + KZ)
+uint cgHash2K(int a, int b)
+{
+    return hashU(uint(a) + cg_keys[CGK_KEYU] + hashU(uint(b) + cg_keys[CGK_KZU]) * CG_PHI);
+}
+
+// ---------------------------------------------------------------- the course at a point (at + edgeE)
+
+struct CgS
+{
+    float base;     // baseY + 0.36 s
+    float cxa;      // cx at the metre below and its increase to s
+    float cxd;
+    float hw;
+    float dish;
+    float shoulder;
+    float gul;
+    float gw;
+    float goff;
+    float roll;
+    float mog;
+    float forest;
+    float glade;
+    float powder;
+    float ridge;
+    float wall;
+    float rtail;
+    float tilt;
+    float bank;
+    float enc;
+    float gU;
+    float u;        // x - cx
+    float au;
+    float e;        // edgeE: distance beyond the nearest way down
+    float lg;
+    float lb;
+    float lh;
+    int m;          // s = m + f
+    float f;
+    int sh;         // s = sh / 2 + sf (sh integer half-metres, sf in (-0.5, 0])
+    float sf;
+    float sr;       // s - SB
+    float s;        // s as a float (thresholds near the start only)
+};
+
+// the segment of s in the table (Course segAt: before the start, the first segment)
+int cgSeg(float sr)
+{
+    int lo = 0;
+    int hi = int(cg_tab0.y) - 1;
+    for (int it = 0; it < 16; it++)
+    {
+        if (lo < hi)
+        {
+            int mid = (lo + hi + 1) / 2;
+            if (cg_tab[mid].x <= sr) { lo = mid; } else { hi = mid - 1; }
+        }
+    }
+    return lo;
+}
+
+// Course.lua edgeE(s, u, |u| - hw, hw): the lanes of the segment of s (its own, then the previous one's)
+void cgEdge(inout CgS S)
+{
+    float e = S.au - S.hw;
+    float e0 = e;
+    float lg = 0.0;
+    float lb = 0.0;
+    float lh = 0.0;
+    vec4 seg = cg_tab[cgSeg(S.sr)];
+    int j0 = int(cg_tab1.x) + 4 * int(seg.y);
+    int nl = int(seg.z);
+    for (int n = 0; n < nl; n++)
+    {
+        int o = j0 + 4 * n;
+        vec4 A = cg_tab[o];         // s0, s1, off, w
+        vec4 B = cg_tab[o + 1];     // s0 + L1, s1 - L2, s0 + 1.5 L1, s1 - 1.5 L2
+        vec4 C = cg_tab[o + 2];     // s0 + 0.2 L1, s0 + 1.3 L1, s1 - 1.3 L2, s1 - 0.2 L2
+        vec4 D = cg_tab[o + 3];     // ph integer part, ph fraction, gully 0/1
+        if (!(S.sr < A.x || S.sr > A.y))
+        {
+            // laneU: vn1z(s / 85 + ph)
+            int li;
+            float lf;
+            cgMap(S.sh, S.sf, 1, 0, 170, li, lf);
+            lf += D.y;
+            float lfl = floor(lf);
+            li += int(D.x) + int(lfl);
+            lf -= lfl;
+            float ul = A.z * cgSm(A.x, B.x, S.sr) * (1.0 - cgSm(B.y, A.y, S.sr))
+                + 5.0 * cgVn1(li, lf, cg_keys[CGK_ZLANE]) * cgSm(A.x, B.z, S.sr) * (1.0 - cgSm(B.w, A.y, S.sr));
+            float d = abs(S.u - ul);
+            float el = d - A.w;
+            float ks = cgSm(C.x, C.y, S.sr) * (1.0 - cgSm(C.z, C.w, S.sr));
+            float q = max(8.0 - abs(e - el), 0.0) / 8.0;
+            e = min(e, el) - q * q * 8.0 * 0.25;
+            if (e0 > 0.0 && el > 0.0 && S.u * ul > 0.0 && abs(S.u) < abs(ul))
+            {
+                float k = cgSm(S.hw, S.hw + A.w + 8.0, abs(ul)) * ks;
+                float W = e0 + el;
+                lb = max(lb, k);
+                lh = max(lh, k * (4.0 * e0 * el / (W * W)) * min(1.0, W / 36.0));
+            }
+            if (D.z > 0.5 && d < A.w * 2.6)
+            {
+                float qq = d / (A.w * 1.35);
+                float v = exp(-qq * qq) * cgSm(A.w * 2.6, A.w * 1.5, d)
+                    * cgSm(S.hw + 2.0, S.hw + 2.0 * A.w + 6.0, abs(ul)) * ks;
+                lg = max(lg, v);
+            }
+        }
+    }
+    S.e = e;
+    S.lg = lg;
+    S.lb = lb;
+    S.lh = lh;
+}
+
+// Course.lua at(s) (chunk fields, linear between metres) + u + edgeE, at the point (q, r)
+CgS cgSample(ivec2 q, vec2 r)
+{
+    CgS S;
+    S.sh = -q.y;
+    S.sf = -r.y;
+    int m2 = cgFloorDiv(S.sh, 2);
+    float fr = float(S.sh - 2 * m2) * 0.5 + S.sf;
+    float fl = floor(fr);
+    S.m = m2 + int(fl);
+    S.f = fr - fl;
+    S.sr = float(S.sh - 2 * int(cg_tab0.x)) * 0.5 + S.sf;
+    S.s = float(S.sh) * 0.5 + S.sf;
+
+    int ci = cgFloorDiv(S.m, CG_CH);
+    int o = ((ci & 15) * 2049 + (S.m - ci * CG_CH)) * 5;
+    float f = S.f;
+    vec4 v0 = cg_chunk[o] + (cg_chunk[o + 5] - cg_chunk[o]) * f;
+    vec4 v1 = cg_chunk[o + 1] + (cg_chunk[o + 6] - cg_chunk[o + 1]) * f;
+    vec4 v2 = cg_chunk[o + 2] + (cg_chunk[o + 7] - cg_chunk[o + 2]) * f;
+    vec4 v3 = cg_chunk[o + 3] + (cg_chunk[o + 8] - cg_chunk[o + 3]) * f;
+    vec4 v4 = cg_chunk[o + 4] + (cg_chunk[o + 9] - cg_chunk[o + 4]) * f;
+    S.base = v0.x;
+    S.cxa = cg_chunk[o].y;
+    S.cxd = (cg_chunk[o + 5].y - S.cxa) * f;
+    S.hw = v0.z;
+    S.dish = v0.w;
+    S.shoulder = v1.x;
+    S.gul = v1.y;
+    S.gw = v1.z;
+    S.goff = v1.w;
+    S.roll = v2.x;
+    S.mog = v2.y;
+    S.forest = v2.z;
+    S.glade = v2.w;
+    S.powder = v3.x;
+    S.ridge = v3.y;
+    S.wall = v3.z;
+    S.rtail = v3.w;
+    S.tilt = v4.x;
+    S.bank = v4.y;
+    S.enc = v4.z;
+    S.gU = v4.w;
+    // u = x - cx, with x = q.x / 2 + r.x (the difference first: both are exact float32 values)
+    S.u = (float(q.x) * 0.5 - S.cxa) + r.x - S.cxd;
+    S.au = abs(S.u);
+    cgEdge(S);
+    return S;
+}
+
+// ---------------------------------------------------------------- height pieces (CourseHeight.lua L65-140)
+
+// relief(x + dq.x / 2, z + dq.y / 2, e, cell)
+float cgRelief(ivec2 q, vec2 r, ivec2 dq, float e, float cell)
+{
+    int qx = q.x + dq.x;
+    int qz = q.y + dq.y;
+    float m = cgSm(30.0, 900.0, e);
+    float r1 = 1.0 - abs(cgN2(qx, r.x, 1, 0, 2800, qz, r.y, 1, 0, 2800, cg_keys[CGK_Z2_71]));               // mx, mz
+    float r2 = 1.0 - abs(cgN2(qx, r.x, 23, 142800, 28000, qz, r.y, 23, 0, 28000, cg_keys[CGK_Z2_72]));   // mx 2.3 + 5.1, mz 2.3
+    float r3t = 30.0;
+    if (cell < 40.0)
+    {
+        float r3 = 1.0 - abs(cgN2(qx, r.x, 51, 0, 28000, qz, r.y, 51, 61600, 28000, cg_keys[CGK_Z2_73]));  // mx 5.1, mz 5.1 + 2.2
+        r3t = r3 * r3 * 60.0;
+    }
+    float em = cgN2(qz, r.y, 1, 0, 4000, qx, r.x, 1, 0, 4000, cg_keys[CGK_Z2_74]);                       // mz 0.7, mx 0.7
+    return m * m * (r1 * r1 * 520.0 + r2 * r2 * 170.0 + r3t) * (0.35 + 0.65 * cgSm(0.0, 1500.0, e + 400.0 * em));
+}
+
+// gullies(px, pz, dx, dz, seedKey) with px = ix + fx, pz = iz + fz: value, d/dx, d/dz
+vec3 cgGullies(int ix, float fx0, int iz, float fz0, float dx, float dz, uint seedKey)
+{
+    float fx = fx0 - 0.5;
+    float fz = fz0 - 0.5;
+    float v = 0.0;
+    float gx = 0.0;
+    float gz = 0.0;
+    float wt = 0.0;
+    for (int j = -1; j <= 1; j++)
+    {
+        uint nzj = uint(iz + j) * 668265263u;
+        for (int i = -1; i <= 1; i++)
+        {
+            uint n = (uint(ix + i) * 374761393u) ^ nzj ^ seedKey;
+            n = (n ^ (n >> 13u)) * 1274126177u;
+            n = n ^ (n >> 16u);
+            float qx = fx - float(i) - (float(n & 65535u) / 65536.0 - 0.5) * 0.5;
+            float qz = fz - float(j) - (float(n >> 16u) / 65536.0 - 0.5) * 0.5;
+            float d = 1.0 - (qx * qx + qz * qz) / 1.5625;
+            if (d > 0.0)
+            {
+                float w = d * d * d;
+                float ph = (qx * dx + qz * dz) * CG_TAU;
+                float sn = sin(ph);
+                v += cos(ph) * w;
+                gx -= sn * dx * w;
+                gz -= sn * dz * w;
+                wt += w;
+            }
+        }
+    }
+    wt = 1.0 / wt;
+    return vec3(v * wt, gx * wt, gz * wt);
+}
+
+vec3 cgGulliesAt(ivec2 q, vec2 r, int ax, int bx, int dxd, int az, int bz, int dzd, float dx, float dz, uint key)
+{
+    int ix;
+    int iz;
+    float fx;
+    float fz;
+    cgMap(q.x, r.x, ax, bx, dxd, ix, fx);
+    cgMap(q.y, r.y, az, bz, dzd, iz, fz);
+    return cgGullies(ix, fx, iz, fz, dx, dz, key);
+}
+
+// the U gully's depth at ug metres from the trough's line
+float cgUWall(float ug, float gw, float goff)
+{
+    float a = abs(ug);
+    float fw = CG_UF * gw;
+    float w = CG_UW * gw;
+    float sd = clamp(((ug > 0.0) ? 1.0 : -1.0) * goff / 8.0, -1.0, 1.0);
+    float prof;
+    if (a <= fw) { prof = 1.0; }
+    else if (a >= fw + w) { prof = 0.0; }
+    else { prof = 0.5 + 0.5 * cos(CG_PI * (a - fw) / w); }
+    return prof - 0.22 * sd * cgSm(fw, fw + w, a) * (1.0 - cgSm(fw + w + 2.0, fw + w + 12.0, a));
+}
+
+// the smooth line through a mogul field (C.mogChan): 0.5 hw vn1z(s / 105 + 7.3)
+float cgMogChan(CgS S)
+{
+    return 0.5 * S.hw * cgN1(S.sh, S.sf, 1, 1533, 210, cg_keys[CGK_Z1_MOG]);
+}
+
+float cgMogField(CgS S)
+{
+    return cgSm(S.hw * 1.1, S.hw * 0.8, S.au) * cgSm(2.4, 6.5, abs(S.u - cgMogChan(S)));
+}
+
+// angle k X with k = 2 pi / 1024 and X = n / 2 + rm (n: an integer combination of q.x, q.y; rm: of r.x, r.y)
+float cgAng(int n, float rm)
+{
+    return CG_TAU * float(cgFloorMod(n, 2048)) / 2048.0 + (CG_TAU / 1024.0) * rm;
+}
+
+// strata(x, y, z) with y = yr + 0.36 z (yr: height above the reference plane): bed index ft and fraction fr
+void cgStrata(ivec2 q, vec2 r, float yr, out int ft, out float fr)
+{
+    float axz = cgAng(q.x + q.y, r.x + r.y);
+    float amz = cgAng(q.x - q.y, r.x - r.y);
+    float ax = cgAng(q.x, r.x);
+    float az = cgAng(q.y, r.y);
+    float up = 0.84 * sin(axz + 1.1 * sin(amz + 0.7)) + 0.32 * sin(cgAng(2 * q.x, 2.0 * r.x) + 1.7 * sin(az))
+        + 0.20 * sin(cgAng(3 * q.y, 3.0 * r.y) + 1.3 * sin(ax) + 1.1)
+        + 0.09 * sin(cgAng(4 * (q.x - q.y), 4.0 * (r.x - r.y)) + 2.0 * sin(axz));
+    float ph = 2.1 * sin(amz + 0.4) + 1.3 * sin(cgAng(2 * q.y, 2.0 * r.y) + 1.1 * sin(ax));
+    // y / 64 = 9 q.z / 3200 (exact integer part P) + (yr + 0.36 r.z) / 64
+    int P = cgFloorDiv(9 * q.y, 3200);
+    float uf = float(9 * q.y - P * 3200) / 3200.0 + (yr + 0.36 * r.y) / 64.0 + up;
+    // the two sines of u have periods 16 / 5 and 16 / 13: P mod 16 keeps their arguments small
+    float U = float(cgFloorMod(P, 16)) + uf;
+    float tf = uf + 0.22 * sin(1.9634954 * U + 1.7 + ph) + 0.035 * sin(5.1050881 * U + 0.6 - 0.8 * ph);
+    float tfl = floor(tf);
+    ft = P + int(tfl);
+    fr = tf - tfl;
+}
+
+// math.fmod(s / 240, 1) (truncated: negative before the start)
+float cgRidgePhase(CgS S)
+{
+    int n = S.sh;
+    int an = n < 0 ? -n : n;
+    int ti = an / 480;
+    if (n < 0) { ti = -ti; }
+    float tr = float(n - ti * 480) / 480.0 + S.sf / 240.0;
+    return (S.s < 0.0) ? tr - ceil(tr) : tr - floor(tr);
+}
+
+// first feature record and count of the bucket floor(s / 32) + db (count 0 outside the table)
+ivec2 cgBucket(CgS S, int db)
+{
+    int b = cgFloorDiv(S.m, 32) + db - int(cg_tab0.z);
+    if (b < 0 || b >= int(cg_tab0.w)) { return ivec2(0, 0); }
+    vec4 bk = cg_tab[int(cg_tab1.y) + b];
+    return ivec2(int(bk.x), int(bk.y));
+}
+
+// ---------------------------------------------------------------- the height field (CourseHeight.lua height)
+
+float cgHeight(ivec2 q, vec2 r, CgS S, float cell)
+{
+    float u = S.u;
+    float au = S.au;
+    float hw = S.hw;
+    float e = S.e;
+    float h = S.base;
+    // the dish levels off into the apron gently
+    {
+        float rr = au / hw;
+        float r1 = rr - 1.0;
+        float k;
+        if (r1 < 0.0) { k = rr * rr; }
+        else if (r1 < 0.6) { k = 1.0 + 2.0 * r1 - r1 * r1 / 0.6; }
+        else { k = 1.6; }
+        h += S.dish * k;
+    }
+    if (S.tilt != 0.0) { h += S.tilt * u / sqrt(1.0 + u * u / (1.44 * hw * hw)); }
+    if (S.bank != 0.0)
+    {
+        float qb = clamp((((S.bank > 0.0) ? u : -u) / hw - 0.45) / 1.2, 0.0, 1.0);
+        h += abs(S.bank) * qb * qb * qb * (10.0 - 15.0 * qb + 6.0 * qb * qb);
+    }
+    float rf = S.ridge;
+    if (e > 15.0) { rf = S.ridge + (S.rtail - S.ridge) * cgSm(15.0, 60.0, e); }
+    if (e > 0.0)
+    {
+        float ap = CG_APRON * (1.0 - rf) * (1.0 - S.enc);
+        float ea = max(e - ap, 0.0);
+        if (ap > 0.0) { h += 0.05 * min(e, ap); }
+        float t = ea / 55.0;
+        float rise = 55.0 * (t * t / (1.0 + t));
+        float nr = 150.0 * (1.0 - exp(-rise / 150.0));
+        float ph = cgRidgePhase(S);
+        float qh;
+        if (ph < 0.8) { qh = 0.5 + 0.5 * cos(CG_PI * ph / 0.8); } else { qh = 0.5 - 0.5 * cos(CG_PI * (ph - 0.8) / 0.2); }
+        float rs = clamp((S.rtail - 0.74) / 0.26, 0.0, 1.0);
+        float rh = max(S.ridge, rs) * qh;
+        float ef = max(e - 170.0, 0.0);
+        float tf = ef / 55.0;
+        float riseF = 55.0 * (tf * tf / (1.0 + tf));
+        h += (nr * S.shoulder * (1.0 - rf) - rh * (20.0 * (1.0 - exp(-e * e / 1300.0)) - 9.0 * cgSm(100.0, 170.0, e))
+            - rf * (0.62 * exp(-ef / 260.0) * riseF + 11.0 * (1.0 - exp(-ef * ef / 400.0))) + 0.36 * S.wall * (rise - nr));
+    }
+    // big mountain relief far from the run
+    if (e > 30.0)
+    {
+        float m = cgSm(30.0, 900.0, e);
+        float hm = cgRelief(q, r, ivec2(0, 0), e, cell);
+        float w = cgSm(70.0, 420.0, e);
+        if (w > 0.01)
+        {
+            float sg = (u > 0.0) ? 1.0 : -1.0;
+            float gx = (cgRelief(q, r, ivec2(48, 0), e + sg * 24.0, cell) - hm) / 24.0
+                + sg * mix(S.shoulder * (1.0 - rf), 0.36 * S.wall, cgSm(60.0, 300.0, e));
+            float gz = (cgRelief(q, r, ivec2(0, 48), e, cell) - hm) / 24.0 + 0.36;
+            float sl = sqrt(gx * gx + gz * gz);
+            float K = 1.7 * min(1.0, 1.4 / (sl + 1e-6));
+            float dx = gz * K;
+            float dz = -gx * K;
+            // four sizes, each bent by the ones before it
+            vec3 g3 = cgGulliesAt(q, r, 1, 5460, 1400, 1, 11480, 1400, dx, dz, cg_keys[CGK_G1213]);       // x/700+3.9, z/700+8.2
+            float rg = max(0.5 - 0.5 * g3.x, 0.0);
+            float g = 52.0 * m * (1.27 - 2.0 * sqrt(rg));
+            float ex = g3.y * 0.5;
+            float ez = g3.z * 0.5;
+            if (cell <= 40.0)
+            {
+                g3 = cgGulliesAt(q, r, 1, 0, 520, 1, 0, 520, dx + ez * 1.4, dz - ex * 1.4, cg_keys[CGK_G911]);   // x/260, z/260
+                rg = max(0.5 - 0.5 * g3.x, 0.0);
+                g += 22.0 * (1.27 - 2.0 * sqrt(rg));
+                ex += g3.y;
+                ez += g3.z;
+            }
+            if (cell <= 16.0)
+            {
+                g3 = cgGulliesAt(q, r, 10, 42904, 2480, 10, -12648, 2480, dx + ez * 1.4, dz - ex * 1.4,
+                    cg_keys[CGK_G577]);                                                                      // x/124+17.3, z/124-5.1
+                rg = max(0.5 - 0.5 * g3.x, 0.0);
+                g += 10.0 * (1.27 - 2.0 * sqrt(rg));
+                ex += g3.y * 1.05;
+                ez += g3.z * 1.05;
+            }
+            if (cell <= 4.0)
+            {
+                g3 = cgGulliesAt(q, r, 10, -10266, 1180, 10, 37642, 1180, dx + ez * 1.4, dz - ex * 1.4,
+                    cg_keys[CGK_G353]);                                                                      // x/59-8.7, z/59+31.9
+                rg = max(0.5 - 0.5 * g3.x, 0.0);
+                g += 4.2 * (1.27 - 2.0 * sqrt(rg));
+            }
+            hm += w * cgSm(0.2, 0.7, sl) * (0.35 + 0.65 * m) * g;
+        }
+        if (cell < 12.0 && m > 0.05)
+        {
+            float fine = 0.0;
+            if (cell < 4.0) { fine = m * 4.0 * cgN2(q.x, r.x, 1, 0, 46, q.y, r.y, 1, 0, 46, cg_keys[CGK_Z2_76]); }
+            hm += (m * 14.0 * cgN2(q.x, r.x, 1, 0, 180, q.y, r.y, 1, 0, 180, cg_keys[CGK_Z2_75]) + fine);
+        }
+        if (w > 0.01 && cell <= 20.0)
+        {
+            // rock bands along the beds of the rock
+            int ft;
+            float fr;
+            cgStrata(q, r, h + hm, ft, fr);
+            float nb = cgN2(q.x + q.y, r.x + r.y, 5, 8606 * ft, 2600, q.x - q.y, r.x - r.y, 1, 2422 * ft, 1400,
+                cg_keys[CGK_Z2_79]);                       // (x+z)/260 + 3.31 ft, (x-z)/700 + 1.73 ft
+            float k = w * (0.10 + 0.74 * cgSm(-0.3, 0.3, nb));
+            hm += (cgSm(0.22, 0.78, fr) - fr) * 64.0 * k;
+        }
+        h += hm;
+    }
+    if (S.gul > 0.01)
+    {
+        float ug = u - S.goff;
+        float g = exp(-(ug * ug) / (S.gw * S.gw));
+        if (S.gU > 0.001) { g += (cgUWall(ug, S.gw, S.goff) - g) * S.gU; }
+        h -= S.gul * g;
+    }
+    if (S.lg > 0.001) { h -= 2.4 * S.lg; }
+    if (S.lh > 0.001) { h += 1.1 * S.lh; }
+    if (S.ridge > 0.01)
+    {
+        float qd = (au - hw - 4.0) / 10.0;
+        if (qd > -3.0 && qd < 3.0)
+        {
+            h += S.ridge * 0.8 * exp(-qd * qd) * (0.75 + 0.25 * cgN1(S.sh, S.sf, 1, 0, 74, cg_keys[CGK_Z1_41]));   // s/37
+        }
+    }
+    if (S.roll != 0.0) { h += S.roll * cgSm(hw * 1.5, hw * 0.7, au); }
+    if (S.mog > 0.01 && cell <= 1.0)
+    {
+        int r0;
+        float qm;
+        cgMap(S.sh, S.sf, 5, 0, 56, r0, qm);                 // row = s / 5.6
+        float ph = float(r0 & 1) * 0.5 + CG_M_J * cgN1(r0, 0.0, 17, 0, 10, cg_keys[CGK_Z1_9]);   // vn1z(r0 * 1.7)
+        float col = u / CG_M_W + ph;
+        float b0 = 0.5 + 0.5 * cos(fract(col) * CG_TAU);
+        float along;
+        if (qm < CG_M_Q) { along = cgSm(0.0, CG_M_Q, qm); } else { along = 1.0 - cgSm(CG_M_Q, 1.0, qm); }
+        float bx = b0 + CG_M_R * (b0 - b0 * b0);
+        uint hb = cgHash2K(int(floor(col + 0.5)) + 4096, r0 + 4096);
+        float big = CG_M_B0 + CG_M_B1 * float(hb & 65535u) / 65536.0;
+        h += (cg_tab1.z * S.mog * CG_M_H * big * bx * along * cgMogField(S) - S.mog * 0.2);
+    }
+    // natural undulation
+    h += 1.7 * cgN2(q.x, r.x, 1, 0, 122, q.y, r.y, 1, 0, 122, cg_keys[CGK_Z2_3]);                       // x/61
+    if (cell <= 12.0) { h += 0.75 * cgN2(q.x, r.x, 1, 0, 54, q.y, r.y, 1, 0, 54, cg_keys[CGK_Z2_4]); }   // x/27
+    if (cell <= 5.0) { h += 0.32 * cgN2(q.x, r.x, 5, 0, 113, q.y, r.y, 5, 0, 113, cg_keys[CGK_Z2_5]); }  // x/11.3
+    if (cell <= 1.2)
+    {
+        h += 0.09 * cgN2(q.x, r.x, 5, 0, 31, q.y, r.y, 5, 0, 63, cg_keys[CGK_Z2_6]) * (0.4 + S.powder);    // x/3.1, z/6.3
+    }
+    // kickers and other placed features
+    ivec2 fb = cgBucket(S, 0);
+    for (int n = 0; n < fb.y; n++)
+    {
+        int o = fb.x + 4 * n;
+        vec4 F0 = cg_tab[o];        // kind, s, u, len
+        vec4 F1 = cg_tab[o + 1];
+        if (F0.x < 1.5)
+        {
+            // rock: F1 = cs, rad, h, snow
+            float qr = length(vec2((S.sr - F1.x) * ((S.sr < F1.x) ? 0.45 : 1.0), u - F0.z)) / F1.y;
+            if (qr < 1.0)
+            {
+                float hr = F1.z * (0.45 * sqrt(1.0 - qr * qr) + 0.55 * cgSm(1.0, 0.5, qr));
+                float cap = cg_tab1.w;
+                if (cap > 0.0) { h += cap * (1.0 - exp(-hr / cap)); } else { h += hr; }
+            }
+        }
+        else if (F0.x < 2.5)
+        {
+            // drop: F1 = lip, wid, h, s - lip; F2 = w2 (du > 0), w2 (du <= 0); F3 = lip 0.17 and lip 0.29 split
+            vec4 F2 = cg_tab[o + 2];
+            vec4 F3 = cg_tab[o + 3];
+            float du = u - F0.z;
+            float w2 = (du > 0.0) ? F2.x : F2.y;
+            float lat = cgSm(w2 + 4.0, w2 - 1.0, abs(du));
+            if (lat > 0.0)
+            {
+                float t1 = F3.y + du / 3.3;
+                float t1f = floor(t1);
+                float t2 = F3.w + du / 1.1;
+                float t2f = floor(t2);
+                float lipd = 1.6 * cgVn1(int(F3.x) + int(t1f), t1 - t1f, cg_keys[CGK_Z1_81])
+                    + 0.6 * cgVn1(int(F3.z) + int(t2f), t2 - t2f, cg_keys[CGK_Z1_82]);
+                float d = S.sr - F1.x - lipd;
+                float k;
+                if (d < 0.0) { k = cgSm(F1.w, -4.0, d); }
+                else if (d < 1.4) { k = 1.0 - 0.65 * cgSm(0.0, 1.4, d); }
+                else { k = 0.35 * (1.0 - cgSm(1.4, 13.0, d)); }
+                h += F1.z * k * lat;
+            }
+        }
+        else
+        {
+            // kicker: F1 = wid, h, cos yaw, sin yaw; F2 = mark, land, has yaw
+            vec4 F2 = cg_tab[o + 2];
+            float dsf = S.sr - F0.y;
+            float duf = u - F0.z;
+            if (F2.z > 0.5)
+            {
+                float a = dsf * F1.z + duf * F1.w;
+                duf = duf * F1.z - dsf * F1.w;
+                dsf = a;
+            }
+            float t = dsf / F0.w;
+            if (!(t < -0.2 || t > 2.6))
+            {
+                bool mark = F2.x > 0.5;
+                float lat;
+                if (mark) { lat = cgSm(F1.x * 0.5 + 3.3, F1.x * 0.5 - 0.3, abs(duf)); }
+                else { lat = cgSm(F1.x, F1.x * 0.45, abs(duf)); }
+                if (lat > 0.0)
+                {
+                    float k;
+                    if (t < 1.0)
+                    {
+                        if (t <= 0.0) { k = 0.0; }
+                        else if (mark) { k = pow(t, 1.9); }
+                        else { k = t * t * (3.0 - 2.0 * t) * (0.55 + 0.45 * t); }
+                    }
+                    else
+                    {
+                        float qq = (t - 1.0) * F0.w;
+                        float qb = mark ? 3.4 : 1.4;
+                        if (qq < qb) { k = 1.0 - cgSm(0.0, qb, qq) * 1.25; }
+                        else { k = -0.25 * (1.0 - cgSm(qb, 20.0 * F2.y, qq)); }
+                    }
+                    h += F1.y * k * lat;
+                }
+            }
+        }
+    }
+    return h;
+}
+
+// ---------------------------------------------------------------- trees (CourseHeight.lua treeDensity)
+
+// trees keep clear of a drop and stand off a boulder
+float cgClearAt(CgS S)
+{
+    float k = 1.0;
+    ivec2 fb = cgBucket(S, 0);
+    for (int n = 0; n < fb.y; n++)
+    {
+        int o = fb.x + 4 * n;
+        vec4 F0 = cg_tab[o];
+        vec4 F1 = cg_tab[o + 1];
+        if (F0.x > 1.5 && F0.x < 2.5)
+        {
+            if (S.sr > F0.y - 6.0 && S.sr < F0.y + F0.w + 22.0)
+            {
+                k = min(k, cgSm(F1.y * 0.5 + 4.0, F1.y * 0.5 + 10.0, abs(S.u - F0.z)));
+            }
+        }
+        else if (F0.x < 1.5)
+        {
+            k = min(k, cgSm(F1.y + 0.5, F1.y + 3.0, length(vec2(S.sr - F1.x, S.u - F0.z))));
+        }
+    }
+    return k;
+}
+
+// the lines the run is built round stay clear of trees
+float cgKeepClear(CgS S)
+{
+    float k = 1.0;
+    float u = S.u;
+    float au = S.au;
+    if (S.gul > 0.3)
+    {
+        float a = abs(u - S.goff);
+        float r = (S.gU > 0.5) ? ((CG_UF + CG_UW) * S.gw + 1.0) : (S.gw * 1.3);
+        k *= 1.0 - cgSm(0.3, 1.5, S.gul) * (1.0 - cgSm(r, r + 3.0, a));
+    }
+    k *= mix(cgSm(S.hw - 1.0, S.hw + 1.5, au), 1.0, cgSm(0.3, 0.7, S.glade));
+    if (S.mog > 0.05)
+    {
+        k *= mix(1.0, cgSm(4.5, 8.0, abs(u - cgMogChan(S))), cgSm(0.05, 0.3, S.mog));
+    }
+    for (int db = -1; db <= 2; db++)
+    {
+        ivec2 fb = cgBucket(S, db);
+        for (int n = 0; n < fb.y; n++)
+        {
+            int o = fb.x + 4 * n;
+            vec4 F0 = cg_tab[o];
+            if (F0.x > 2.5)
+            {
+                vec4 F1 = cg_tab[o + 1];
+                bool mark = cg_tab[o + 2].x > 0.5;
+                if (S.sr > F0.y - (mark ? 60.0 : 25.0) && S.sr < F0.y + F0.w + (mark ? 35.0 : 15.0))
+                {
+                    k *= cgSm(F1.x * 0.5 + (mark ? 3.0 : 2.5), F1.x * 0.5 + (mark ? 7.0 : 5.0), abs(u - F0.z));
+                }
+            }
+        }
+    }
+    return k;
+}
+
+// how densely trees stand at the point, 0..1
+float cgTreeDensity(ivec2 q, vec2 r, CgS S)
+{
+    if (S.s < -400.0) { return 0.0; }
+    float u = S.u;
+    float au = S.au;
+    float e = S.e;
+    float d = 0.0;
+    float patch = 0.55 + 0.45 * cgN2(q.x, r.x, 1, 0, 140, q.y, r.y, 1, 0, 140, cg_keys[CGK_Z2_21]);      // x/70, z/70
+    if (e > 3.0)
+    {
+        d = S.forest * cgSm(3.0, 26.0, e) * cgSm(-0.25, 0.25, patch - 0.42);
+        // the apron is open forest, with lanes running down the fall line between the trees
+        if (e < CG_APRON + 40.0)
+        {
+            float ln = abs(cgN2(q.x, r.x, 1, 0, 26, q.y, r.y, 1, 0, 140, cg_keys[CGK_Z2_28]))                // x/13, z/70
+                + 0.5 * abs(cgN2(q.x, r.x, 1, 0, 58, q.y, r.y, 1, 0, 280, cg_keys[CGK_Z2_29]));              // x/29, z/140
+            d = d * ((0.55 + 0.45 * cgSm(CG_APRON * 0.7, CG_APRON + 40.0, e)) * cgSm(0.08, 0.22, ln));
+        }
+        if (S.lb > 0.0)
+        {
+            float v = S.forest * 0.9 * S.lb * cgSm(2.0, 5.0, e) * cgSm(-0.35, 0.1, patch - 0.42);
+            d = max(d, v);
+        }
+        d = d * (1.0 - cgSm(260.0, 620.0, e + 120.0 * cgN2(q.x, r.x, 1, 0, 600, q.y, r.y, 1, 0, 600, cg_keys[CGK_Z2_22])));
+        d = d * (1.0 - S.ridge * cgSm(0.0, 30.0, e));
+    }
+    if (S.enc > 0.01 && e > 0.8)
+    {
+        float v = S.enc * cgSm(0.8, 4.5, e) * (0.8 + 0.2 * patch) * (1.0 - cgSm(70.0, 140.0, e));
+        d = max(d, v);
+    }
+    if (S.gU > 0.01)
+    {
+        float a = abs(u - S.goff);
+        float rr = (CG_UF + CG_UW) * S.gw;
+        float v = 0.6 * S.gU * cgSm(rr + 2.0, rr + 5.0, a) * (1.0 - cgSm(rr + 12.0, rr + 20.0, a))
+            * cgSm(-0.3, 0.2, cgN2(q.x, r.x, 1, 0, 34, q.y, r.y, 1, 0, 58, cg_keys[CGK_Z2_30]));             // x/17, z/29
+        d = max(d, v);
+    }
+    if (S.glade > 0.01)
+    {
+        float lane = cgN2(q.x, r.x, 1, 0, 38, q.y, r.y, 1, 0, 92, cg_keys[CGK_Z2_23]);                       // x/19, z/46
+        float cl = cgN2(q.x, r.x, 1, 0, 110, q.y, r.y, 1, 0, 110, cg_keys[CGK_Z2_24]);                       // x/55, z/55
+        float g = S.glade * cgSm(0.02, 0.36, lane) * cgSm(-0.5, 0.1, cl) * cgSm(S.hw + 6.0, S.hw - 8.0, au);
+        d = max(d, g * 0.46);
+    }
+    // lone groups standing out on the run itself
+    if (au < S.hw && S.s > 150.0)
+    {
+        float lane = 0.42 * S.hw * cgN1(S.sh, S.sf, 1, 690, 300, cg_keys[CGK_Z1_ISL]);                       // s/150+2.3
+        float isl = cgN2(q.x, r.x, 1, 426, 60, q.y, r.y, 1, 0, 92, cg_keys[CGK_Z2_26]);                      // x/30+7.1, z/46
+        float g = S.forest * cgSm(0.50, 0.66, isl) * cgSm(6.0, 11.0, abs(u - lane)) * cgSm(150.0, 230.0, S.s)
+            * (1.0 - S.ridge);
+        d = max(d, g * 0.7 * cg_tab2.x * (1.0 - S.enc));
+    }
+    // the ridge: wind-stunted spruce in loose groups along both edges of the crest
+    if (S.ridge > 0.01)
+    {
+        float g = S.ridge * cgSm(S.hw - 4.5, S.hw - 1.5, au) * cgSm(S.hw + 8.0, S.hw + 3.0, au)
+            * cgSm(-0.2, 0.4, cgN2(q.x, r.x, 1, 0, 42, q.y, r.y, 1, 0, 68, cg_keys[CGK_Z2_27]));            // x/21, z/34
+        d = max(d, g * 0.55);
+    }
+    if (d > 0.0 && e < 14.0) { d *= cgClearAt(S); }
+    if (d > 0.0 && au < S.hw + 6.0) { d *= cgKeepClear(S); }
+    if (S.s < 60.0) { d *= cgSm(8.0, 60.0, S.s + au); }
+    return d;
+}
+
+// ---------------------------------------------------------------- trunk AO (nearTree, levels 0..2)
+
+// 1 - 0.6 smooth(2.6 r, 0.5 r, d) for the nearest trunk of the 3 x 3 tree cells (4.5 m) round the point; 1 when none
+float cgTrunkAo(ivec2 q, vec2 r)
+{
+    int ci;
+    int cj;
+    float fdum;
+    cgMap(q.x, r.x, 1, 0, 9, ci, fdum);     // x / 4.5
+    cgMap(q.y, r.y, 1, 0, 9, cj, fdum);
+    float best = 1e9;
+    float tr = 0.0;
+    bool ok = false;
+    for (int a = -1; a <= 1; a++)
+    {
+        for (int b = -1; b <= 1; b++)
+        {
+            int cx = ci + a;
+            int cz = cj + b;
+            uint h0 = cgHash2K(cx, cz);
+            // the candidate at (c + 0.15 + 0.7 j) 4.5 m: in half-metres 9 c + 1.35 + 6.3 j
+            float jx = 1.35 + 6.3 * (float(h0 & 65535u) / 65536.0);
+            float jz = 1.35 + 6.3 * (float(h0 >> 16u) / 65536.0);
+            float jxf = floor(jx);
+            float jzf = floor(jz);
+            ivec2 tq = ivec2(9 * cx + int(jxf), 9 * cz + int(jzf));
+            vec2 trr = vec2(jx - jxf, jz - jzf) * 0.5;
+            CgS T = cgSample(tq, trr);
+            float d = cgTreeDensity(tq, trr, T);
+            if (d > 0.01)
+            {
+                uint h1 = hashU(h0 + 5369127u);       // 0x51ed27
+                if (!(float(h1 & 65535u) / 65536.0 > d * 0.9))
+                {
+                    float r2 = float((h1 >> 16u) & 255u) / 255.0;
+                    float r3 = float(h1 >> 24u) / 255.0;
+                    float th = (6.5 + 9.5 * r2 * r2 + 2.5 * r3) * (1.0 - 0.6 * T.ridge) * (1.0 + 0.4 * T.enc);
+                    vec2 dv = vec2(float(tq.x - q.x), float(tq.y - q.y)) * 0.5 + (trr - r);
+                    float dist = length(dv);
+                    if (dist < best)
+                    {
+                        best = dist;
+                        tr = th * 0.17;
+                        ok = true;
+                    }
+                }
+            }
+        }
+    }
+    if (!ok) { return 1.0; }
+    return 1.0 - 0.6 * cgSm(tr * 2.6, tr * 0.5, best);
+}
+
+// ---------------------------------------------------------------- rock (rockAt) and the texel
+
+// where a boulder shows bare rock (0..1)
+float cgRockAt(CgS S)
+{
+    float k = 0.0;
+    ivec2 fb = cgBucket(S, 0);
+    for (int n = 0; n < fb.y; n++)
+    {
+        int o = fb.x + 4 * n;
+        vec4 F0 = cg_tab[o];
+        if (F0.x < 1.5)
+        {
+            vec4 F1 = cg_tab[o + 1];
+            if (F1.w < 0.5)
+            {
+                float v = cgSm(1.2, 0.85,
+                    length(vec2((S.sr - F1.x) * ((S.sr < F1.x) ? 0.45 : 1.0), S.u - F0.z)) / F1.y);
+                k = max(k, v);
+            }
+        }
+    }
+    return k;
+}
+
+// The clip texel of level l at the point (q, r), cell = 0.5 * 2^l: (height minus the reference plane, tree density,
+// mountain or -boulder rock, trunk AO), as Clipmap.lua's texelLua.
+vec4 cgTexel(ivec2 q, vec2 r, float cell, int l)
+{
+    CgS S = cgSample(q, r);
+    float h = cgHeight(q, r, S, cell);
+    float den = cgTreeDensity(q, r, S);
+    float ao = 1.0;
+    if (l <= 2 && den > 0.02) { ao = cgTrunkAo(q, r); }
+    float mw = cgSm(30.0, 900.0, S.e);
+    float rk = 0.0;
+    if (l <= 3 && mw < 0.002) { rk = cgRockAt(S); }
+    return vec4(h, den, (rk > 0.0) ? -rk : mw, ao);
+}
+
+#endif

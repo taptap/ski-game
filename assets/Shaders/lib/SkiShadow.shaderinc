@@ -1,0 +1,180 @@
+// SkiShadow.shaderinc - the sun's shadow for the self-written effects (decision D3-A, docs/port/05 section 3.4).
+// Port of Cold Smoke src/02_shaderlib.js SL.shadow (shadowFast; shadowAt's tap layout), reading the depth map that
+// scripts/render/SunDepth.lua renders every frame: one orthographic box along the light, +-62 m, centred 0.62 x 62 m
+// ahead of the camera and snapped to its texels (90_render.js L88-101), holding the same casters as the engine's
+// cascades (castShadows drawables: trees, figures, animals, gates, the near terrain levels).
+// The lit materials do not need this: they get the engine's cascades through light() (ATTENUATION).
+//
+// Use: #include this file (one sampler, `sun_depth`). Every material registered with render/Globals.lua that declares
+// `sun_depth` is bound automatically by SunDepth.lua (texture + u_sd* every frame); others call SunDepth.bind(material).
+// Positions: *E functions take ENGINE space (render space, z forward), *O functions the ORIGINAL render frame
+// (engine (x, y, z) -> (x, y, -z)). bias: the original's units (sun-space depth, 1 = 1199 m), so the original's
+// numbers (0.0015 for the snow in the air, 0.0006 for the shafts...) carry over unchanged.
+// Return value: 1 = in the sun, 0 = in shadow; 1 outside the box, before the first frame and when SunDepth is off.
+
+#ifndef SKI_SKISHADOW_SHADERINC
+#define SKI_SKISHADOW_SHADERINC
+
+uniform highp sampler2D sun_depth : filter_nearest, repeat_disable;
+uniform vec4 u_sdX;   // engine-space rows of the box: x = dot(u_sdX.xyz, p) + u_sdX.w in [-1, 1] (texture u to the right)
+uniform vec4 u_sdY;   //   y = dot(u_sdY.xyz, p) + u_sdY.w in [-1, 1] (texture v downward: v = 0.5 - 0.5 y)
+uniform vec4 u_sdZ;   //   z = dot(u_sdZ.xyz, p) + u_sdZ.w: metres from the box's eye along the light
+uniform vec4 u_sdP;   // x: 1 = map valid, y: size N (texels), z: far clip (m; stored depth = z / far), w: 1 / N
+
+// sun space of an engine-space point: (x, y) in [-1, 1] across the box, z in metres along the light
+vec3 sunSpaceE(vec3 pE)
+{
+    return vec3(dot(u_sdX.xyz, pE) + u_sdX.w, dot(u_sdY.xyz, pE) + u_sdY.w, dot(u_sdZ.xyz, pE) + u_sdZ.w);
+}
+
+// depth (m along the light) of the nearest caster at a texel
+float sunDepthTexel(ivec2 t, int n)
+{
+    return texelFetch(sun_depth, clamp(t, ivec2(0), ivec2(n - 1)), 0).r * u_sdP.z;
+}
+
+// one compare tap with the hardware's 2x2 bilinear filtering (the original's 'linear' comparison sampler):
+// 1 where the point (zm metres along the light) lies on the sun's side of what the map holds at uv
+float sunTap(vec2 uv, float zm)
+{
+    int n = int(u_sdP.y + 0.5);
+    vec2 st = uv * u_sdP.y - 0.5;
+    vec2 i = floor(st);
+    vec2 f = st - i;
+    ivec2 c = ivec2(i);
+    float s00 = step(zm, sunDepthTexel(c, n));
+    float s10 = step(zm, sunDepthTexel(c + ivec2(1, 0), n));
+    float s01 = step(zm, sunDepthTexel(c + ivec2(0, 1), n));
+    float s11 = step(zm, sunDepthTexel(c + ivec2(1, 1), n));
+    return mix(mix(s00, s10, f.x), mix(s01, s11, f.x), f.y);
+}
+
+// shadowFast (02_shaderlib.js L173-179): one filtered tap; 1 beyond 0.97 of the box or outside its depth range
+float sunShadowE(vec3 pE, float bias)
+{
+    float r = 1.0;
+    if (u_sdP.x > 0.5)
+    {
+        vec3 sp = sunSpaceE(pE);
+        if (max(abs(sp.x), abs(sp.y)) <= 0.97 && sp.z >= 1.0 && sp.z <= u_sdP.z)
+        {
+            r = sunTap(vec2(sp.x * 0.5 + 0.5, 0.5 - sp.y * 0.5), sp.z - bias * (u_sdP.z - 1.0));
+        }
+    }
+    return r;
+}
+float sunShadowO(vec3 pO, float bias) { return sunShadowE(vec3(pO.x, pO.y, -pO.z), bias); }
+
+// true while the map holds a rendered box (false before the first frame and while SunDepth is off): a lit material
+// that reads the map instead of the cascades falls back to ATTENUATION when this is false
+bool sunShadowValid() { return u_sdP.x > 0.5; }
+
+// shadowCover (02_shaderlib.js L165-171): 1 where the map answers for the point, fading out across 0.86..0.98 of the
+// box; 0 beyond it, outside its depth range and without a map. What the original weighs its stand-ins for the shadow
+// map by (the forest streaks on the snow, a tree's own shade beyond the box).
+float sunShadowCoverE(vec3 pE)
+{
+    float r = 0.0;
+    if (u_sdP.x > 0.5)
+    {
+        vec3 sp = sunSpaceE(pE);
+        if (sp.z >= 1.0 && sp.z <= u_sdP.z)
+        {
+            r = 1.0 - smoothstep(0.86, 0.98, max(abs(sp.x), abs(sp.y)));
+        }
+    }
+    return r;
+}
+
+// shadowAt (02_shaderlib.js L155-163) without its cloudShade factor (multiply SceneAtmo's cloudShade(p) in): four
+// filtered taps a quarter / three quarters of a texel round the point, fading to "in the sun" across 0.86..0.98 of
+// the box; 1 outside the box. The lit models of the original read their shadow this way (figures, gates, animals,
+// trees), with a bias in the map's depth units: 0.0016 = 1.9 m, so a figure never shadows itself.
+float sunShadowAtE(vec3 pE, float bias)
+{
+    float r = 1.0;
+    if (u_sdP.x > 0.5)
+    {
+        vec3 sp = sunSpaceE(pE);
+        float fade = smoothstep(0.86, 0.98, max(abs(sp.x), abs(sp.y)));
+        if (fade < 1.0 && sp.z >= 1.0 && sp.z <= u_sdP.z)
+        {
+            vec2 uv = vec2(sp.x * 0.5 + 0.5, 0.5 - sp.y * 0.5);
+            float ts = u_sdP.w;
+            float zm = sp.z - bias * (u_sdP.z - 1.0);
+            float s = sunTap(uv + vec2(-0.75, -0.25) * ts, zm) + sunTap(uv + vec2(0.25, -0.75) * ts, zm)
+                + sunTap(uv + vec2(0.75, 0.25) * ts, zm) + sunTap(uv + vec2(-0.25, 0.75) * ts, zm);
+            r = mix(s * 0.25, 1.0, fade);
+        }
+    }
+    return r;
+}
+
+// shadowSoft (02_shaderlib.js L180-209), the snow's own lookup, without its cloudShade factor: the sun is half a
+// degree wide, so an edge blurs with the distance to its caster. Four taps ask whether the caster stands more than
+// 3 m up the ray (0.0025 of the map's depth); where it does, eight taps on a disc turned per point (radius up to
+// clamp(0.25 / sun height, 1, 5) texels) soften the edge, where it does not the tight four-tap kernel keeps the foot
+// sharp. sunY: the sun direction's y (u_sunDir.y). Returns (shadow, fade): shadow is already mixed toward 1 by fade
+// (0 inside the box, 1 beyond 0.98 of it / outside its depth range / no map), as the original's return value.
+vec2 sunShadowSoftE(vec3 pE, float bias, float sunY)
+{
+    vec2 r = vec2(1.0, 1.0);
+    if (u_sdP.x > 0.5)
+    {
+        vec3 sp = sunSpaceE(pE);
+        float fade = smoothstep(0.86, 0.98, max(abs(sp.x), abs(sp.y)));
+        if (fade < 1.0 && sp.z >= 1.0 && sp.z <= u_sdP.z)
+        {
+            vec2 uv = vec2(sp.x * 0.5 + 0.5, 0.5 - sp.y * 0.5);
+            float ts = u_sdP.w;
+            float dz = u_sdP.z - 1.0;
+            float zm = sp.z - bias * dz;
+            float rm = clamp(0.25 / max(sunY, 0.04), 1.0, 5.0) * ts;
+            float zf = zm - 0.0025 * dz;
+            float far = 1.0 - 0.25 * (sunTap(uv + vec2(-0.7, -0.7) * rm, zf) + sunTap(uv + vec2(0.7, -0.7) * rm, zf)
+                + sunTap(uv + vec2(0.7, 0.7) * rm, zf) + sunTap(uv + vec2(-0.7, 0.7) * rm, zf));
+            float s = 0.0;
+            if (far <= 0.0)
+            {
+                s = 0.25 * (sunTap(uv + vec2(-0.75, -0.25) * ts, zm) + sunTap(uv + vec2(0.25, -0.75) * ts, zm)
+                    + sunTap(uv + vec2(0.75, 0.25) * ts, zm) + sunTap(uv + vec2(-0.25, 0.75) * ts, zm));
+            }
+            else
+            {
+                float rr = mix(0.75 * ts, rm, far);
+                // (the original's per-point turn, hashed from its own render-frame x / z: engine z negated)
+                float a = 6.2832 * fract(52.9829 * fract(dot(vec2(pE.x, -pE.z) * 97.0, vec2(0.06711056, 0.00583715))));
+                float c = cos(a) * rr;
+                float sn = sin(a) * rr;
+                mat2 m = mat2(vec2(c, sn), vec2(-sn, c));
+                s = 0.125 * (sunTap(uv + m * vec2(-0.326, -0.406), zm) + sunTap(uv + m * vec2(-0.840, -0.074), zm)
+                    + sunTap(uv + m * vec2(-0.696, 0.457), zm) + sunTap(uv + m * vec2(-0.203, 0.621), zm)
+                    + sunTap(uv + m * vec2(0.962, -0.195), zm) + sunTap(uv + m * vec2(0.473, -0.480), zm)
+                    + sunTap(uv + m * vec2(0.519, 0.767), zm) + sunTap(uv + m * vec2(0.185, -0.893), zm));
+            }
+            r = vec2(mix(s, 1.0, fade), fade);
+        }
+    }
+    return r;
+}
+
+// one unfiltered tap (nearest texel, one fetch instead of four): for loops that average many jittered taps
+// themselves (the shaft march). (textureGather would give the filtered tap in one fetch, but SurfaceShader withdraws
+// it on every backend.)
+float sunShadowPointE(vec3 pE, float bias)
+{
+    float r = 1.0;
+    if (u_sdP.x > 0.5)
+    {
+        vec3 sp = sunSpaceE(pE);
+        if (max(abs(sp.x), abs(sp.y)) <= 0.97 && sp.z >= 1.0 && sp.z <= u_sdP.z)
+        {
+            int n = int(u_sdP.y + 0.5);
+            ivec2 t = ivec2(floor(vec2(sp.x * 0.5 + 0.5, 0.5 - sp.y * 0.5) * u_sdP.y));
+            r = step(sp.z - bias * (u_sdP.z - 1.0), sunDepthTexel(t, n));
+        }
+    }
+    return r;
+}
+
+#endif

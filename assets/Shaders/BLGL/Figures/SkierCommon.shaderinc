@@ -1,0 +1,165 @@
+// SkierCommon.shaderinc - the lighting the skier's materials share (Skier.shader: the body; SkierParts.shader: skis,
+// poles, bindings). Port of the common tail of Cold Smoke's SKIER_FS (src/08_skier.js L1997-2056): the fold relief, the
+// fabric micro-relief, night desaturation, the hemisphere ambient + twilight band, the backlit fuzz (sheen), the rim, the
+// thin-shell glow, the Blinn highlight, the shell's soft sheen, the sky reflection with the goggle lens fold, the
+// headlamp's spill and the fog.
+//
+// Split between the engine's stages (verify-render.md: fragment -> light varyings work; sun brightness PI):
+//   fragment()  everything that does not depend on the sun: EMISSION = ambient + sky sheen + sky reflection + lamp spill,
+//               FOG = the original applyFog; the material numbers go to light() in v_m1 / v_m2 and BACKLIGHT.
+//   light()     the sun (or moon) terms, ATTENUATION = the original's shadow `sh`, SKI_SUN_RADIANCE = sunCol.
+// Materials using this file must be registered with render/Globals.lua (and get `sky_lut` bound, SceneAtmo.shaderinc).
+//
+// Skinned users: texture unit 3 is the skinning matrices' (see Skier.shader); units follow declaration order and this
+// file declares one sampler (SceneAtmo's sky_lut, unit 0).
+
+#ifndef SKIER_COMMON_SHADERINC
+#define SKIER_COMMON_SHADERINC
+
+#include "res://Shaders/lib/SceneAtmo.shaderinc"
+
+// x: night (the original's M.r.x = smooth(0.35, 1, Sky.night)), y / z: first-person lens cut from / to (m; z = 0 off),
+// w: SkierParts only: 1 = left out of the colour pass (first person, SkierView.setFirstPerson)
+uniform vec4 u_skier = vec4(0.0, 0.0, 0.0, 0.0);
+
+varying vec4 v_m1;      // fragment -> light: specP, specS, sheen, cloth
+varying vec4 v_m2;      // fragment -> light: shell * kz, lift, lensK, lensV
+// fragment -> light: x the original's sh = shadowAt(wp + N * 0.035, 0.0016) * cloudShade (08_skier.js L2009) read from
+// the game's own sun map (render/SunDepth.lua, SkiShadow.shaderinc), y 1 = x is valid (0: SunDepth off, use the
+// cascades). The bias is 1.9 m of the map's depth: the figure never shadows itself, only what stands well sunward of
+// it does; the cascades' own bias let the body shade its own wrapped terminator, rim and shell glow (the dull jacket)
+varying vec4 v_sh;
+
+const vec3 SKIER_ORANGE = vec3(0.950, 0.255, 0.026);      // SKIER_LOOK.jacket.alb (M.c unused: no other players)
+
+// skN: a smooth noise, -0.5..0.5, one cell to the unit (SKIER_SSL)
+float skN(vec2 p)
+{
+    vec2 i = floor(p);
+    vec2 f = p - i;
+    vec2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    return mix(mix(hash21(i), hash21(i + vec2(1.0, 0.0)), u.x), mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), u.x), u.y) - 0.5;
+}
+
+// The first-person lens cut (SKIER_FS L1555): near the lens the figure is left out through a fixed screen-door pattern.
+// Call first in fragment(); returns true when the pixel is to be discarded.
+// (set by figures/Fpv.lua through SkierView.setLensCut: 0.80-1.00 m while the first-person arms are shown)
+// The original jitters the pattern with v.clip.xy (pixel coordinates); FRAGCOORD.xy is the same on D3D11 (top-left).
+bool skierLensCut(vec3 wp, vec3 cam, vec2 fragXY)
+{
+    bool cut = false;
+    if (u_skier.z > 0.0)
+    {
+        float dc = distance(wp, cam);
+        if (dc < u_skier.z)
+        {
+            float dz = fract(52.9829189 * fract(dot(fragXY, vec2(0.06711056, 0.00583715))));
+            cut = dc < mix(u_skier.y, u_skier.z, dz);
+        }
+    }
+    return cut;
+}
+
+// The fold relief (L2002-2005): `fold` is a height over the surface (m); its screen slopes turn the normal. Invariant
+// under the engine's mirrored frame (the surface-gradient form flips sign twice).
+vec3 skierFoldNormal(vec3 N, vec3 V, vec3 wp, float fold)
+{
+    vec3 dpx = dFdx(wp);
+    vec3 dpy = dFdy(wp);
+    vec3 r1 = cross(dpy, N);
+    vec3 r2 = cross(N, dpx);
+    float det = dot(dpx, r1);
+    vec3 grd = (dFdx(fold) * r1 + dFdy(fold) * r2) * (sign(det) / max(abs(det), 1e-10));
+    // (edge = 0: one material per mesh here, the original's id derivative is 0 inside a part)
+    grd *= min(1.0, 1.1 / max(length(grd), 1e-5)) * sat(dot(N, V) * 5.0);
+    return normalize(N - grd);
+}
+
+// Everything lit by the sky, the headlamp and the fog: returns EMISSION. alb: the (night-greyed) albedo, albL: before
+// the greying, N/V/wp engine world space.
+vec3 skierAmbient(vec3 alb, vec3 albL, vec3 N, vec3 V, vec3 wp, float ao, float sheen, float shellKz, float gloss,
+                  vec3 glossTint, float lensK, float lensV, float nk)
+{
+    float ndv = sat(dot(N, V));
+    float fr = pow(1.0 - ndv, 3.0);
+    vec3 amb = u_ambSky.rgb * (0.5 + 0.5 * N.y) + u_ambGnd.rgb * (0.5 - 0.5 * N.y) * 1.25 + twiLight(N);
+    vec3 col = alb * amb * ao;
+    // the fuzz against the sky
+    col += alb * u_ambSky.rgb * sheen * fr * 0.6 * ao;
+    // a shell cloth's soft sheen of the sky where it is seen at a slant
+    vec3 Rv = reflect(-V, N);
+    col += shellKz * u_ambSky.rgb * ((0.4 + 0.6 * sat(Rv.y * 1.5 + 0.4)) * (0.025 + 0.20 * pow(1.0 - ndv, 2.5)) * ao);
+    if (gloss > 0.0)
+    {
+        vec3 R = reflect(-V, N);
+        // (the lens: its curve folds the sky into its top half and the snow into its bottom)
+        R = normalize(vec3(R.x, mix(R.y, 0.12 + 0.55 * lensV, lensK), R.z));
+        // (max: guards the reflection against a negative / NaN LUT texel; min / max return the other operand for NaN on
+        // D3D11 and Metal)
+        vec3 env = max(skyLut(normalize(vec3(R.x, abs(R.y) * 0.9 + 0.02, R.z))), vec3(0.0));
+        // snow below the horizon
+        env = mix(env, vec3(0.75, 0.80, 0.90) * (u_ambSky.rgb + u_sunCol.rgb * 0.35), sstep(0.05, -0.25, R.y));
+        float f0 = 0.04 + 0.96 * pow(1.0 - ndv, 5.0);
+        col += env * glossTint * gloss * mix(f0, 1.0, step(0.5, gloss));
+    }
+    // the headlamp's spill: hands, grips and the fronts of the skis are in front of and below it, at the edge of its
+    // flood (the head and the back take none); it lights them in their own colours
+    {
+        // (branch-free: the original's `if (U.lamp.w > 0 && nk > 0)`; lampLight is 0 when the lamp is off)
+        vec3 dl = u_lamp.xyz - wp;
+        float r2 = max(dot(dl, dl), 1e-8);
+        float rl = sqrt(r2);
+        float c = dot(-dl, u_lampDir.xyz) / max(rl, 1e-2);
+        float lamp = max(u_lamp.w, 0.0) * lampCone(c) / (r2 + 30.0);
+        col += albL * vec3(1.0, 0.85, 0.64) * (lamp * sat(dot(N, dl / rl) + 0.1) * smoothstep(0.18, 0.40, rl) * 2.2 * nk);
+    }
+    return col;
+}
+
+// The sun's (or the moon's) share (L2008-2041). The shadow: v_sh (the game's sun map, as the original), or
+// ATTENUATION (the engine cascades) while that map is off; LIGHT_COLOR / PI = sunCol.
+void light()
+{
+    vec3 sun = SKI_SUN_RADIANCE;
+    float sh = mix(ATTENUATION, v_sh.x, v_sh.y);
+    vec3 N = NORMAL;
+    vec3 V = VIEW;
+    vec3 L = LIGHT;
+    vec3 alb = ALBEDO;
+    float specP = v_m1.x;
+    float specS = v_m1.y;
+    float sheen = v_m1.z;
+    float cloth = v_m1.w;
+    float shellKz = v_m2.x;
+    float lift = v_m2.y;
+    float lensK = v_m2.z;
+    float lensV = v_m2.w;
+    float ndl = dot(N, L);
+    float ndv = sat(dot(N, V));
+    // woven cloth: the light wraps round it softly
+    float wrapD = sat((ndl + 0.25 * cloth) / (1.0 + 0.25 * cloth));
+    vec3 col = alb * sun * (wrapD * sh);
+    // sun through the fuzz at grazing angles, strongest when backlit
+    float fr = pow(1.0 - ndv, 3.0);
+    float back = sat(dot(-V, L) * 0.5 + 0.5);
+    col += (alb * 0.6 + 0.08) * sun * (sheen * fr * (0.25 + 1.6 * back * back) * sh * sat(ndl * 2.0 + 0.9) * lift);
+    // against the light every edge that still sees the sun burns: the outline that lifts the figure off the snow
+    float rim = pow(1.0 - ndv, 1.45) * back * back * sat(ndl * 1.6 + 0.8) * sh;
+    col += (alb * 0.5 + 0.24 * lift) * sun * (rim * (0.75 + 1.1 * sheen) * lift);
+    // a thin shell with the sun behind it is lit from inside (BACKLIGHT = alb * 0.24 * cloth * lift, from fragment())
+    col += BACKLIGHT * sun * (back * back * sat(0.6 - ndl) * (0.35 + 0.65 * sh));
+    vec3 Hh = normalize(V + L);
+    float nh = max(dot(N, Hh), 0.0);
+    vec3 spec = sun * (sh * specS * pow(nh, specP) * sat(ndl * 4.0));
+    // a shell cloth's broad weak mirror of the sun on the slopes turned to it
+    spec += sun * (shellKz * sh * 0.07 * pow(nh, 9.0) * sat(ndl * 3.0));
+    // the goggle lens: a glint of the sun folded by the lens
+    vec3 R = reflect(-V, N);
+    R = normalize(vec3(R.x, mix(R.y, 0.12 + 0.55 * lensV, lensK), R.z));
+    float rl = sat(dot(R, L));
+    spec += sun * (sh * lensK * (0.25 * sstep(0.55, 0.0, abs(lensV - 0.15)) * pow(rl, 6.0) + 1.5 * pow(rl, 300.0)));
+    DIFFUSE_LIGHT += col;
+    SPECULAR_LIGHT += spec;
+}
+
+#endif
