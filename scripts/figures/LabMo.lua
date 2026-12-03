@@ -75,8 +75,9 @@ local function loadData()
 end
 
 -- ---------------------------------------------------------------- helpers
--- (NaN as in the original's JS: Math.min(1, Math.max(0, NaN)) and Math.sign(NaN) are NaN. This VM's NaN comparisons
--- are not IEEE (docs/port/verify-nan.md): the exact test sits in the branches a NaN can take, in range costs nothing)
+-- (NaN as in the original's JS: Math.min(1, Math.max(0, NaN)) and Math.sign(NaN) are NaN. On an IEEE VM a NaN takes no
+-- branch; Windows Release runtimes built before 2026-12-03 compare NaN non-IEEE (docs/port/verify-nan.md) and send it
+-- down one: the exact test sits on every path a NaN can end on, in range costs nothing)
 local function sm(e0, e1, x)
     local t = (x - e0) / (e1 - e0)
     if t > 1 then
@@ -94,6 +95,7 @@ local function sign(x)
         if isnan(x) then return x end
         return 1
     end
+    if isnan(x) then return x end
     return 0
 end
 
