@@ -38,6 +38,11 @@ uniform vec4 u_clothWind = vec4(0.0, 0.0, 1.0, 0.0);
 // of the bones left out of the colour pass, z 1 = on, w 1 = the whole figure left out (the shadow pass ignores discard)
 uniform vec4 u_skierGone = vec4(0.0, 0.0, 0.0, 0.0);
 
+// which body (SkierView BODIES): x 1 = the default Tripo body, with its programmatic recolours (beanie, goggle strap and
+// lenses, gaiter, the brown pack) and the pack left out of the flutter; 0 = another body, drawn from its own maps as they
+// are (those recolours find their regions by bind-pose position and texel colour, which only fit the default body)
+uniform vec4 u_body = vec4(1.0, 0.0, 0.0, 0.0);
+
 varying vec4 v_bp;      // xyz: bind-pose position in the ORIGINAL frame (VERTEX.x, VERTEX.y, -VERTEX.z); w: weight on
                         // the bones left out (first person)
 
@@ -66,7 +71,7 @@ void vertex()
     {
         float y0 = bp.y;
         float isClothY = smoothstep(0.30, 0.42, y0) * (1.0 - smoothstep(1.34, 1.44, y0));
-        float isPack = smoothstep(0.10, 0.15, bp.z) * smoothstep(0.94, 1.01, y0) * (1.0 - smoothstep(1.38, 1.45, y0)) * (1.0 - smoothstep(0.15, 0.20, abs(bp.x)));
+        float isPack = smoothstep(0.10, 0.15, bp.z) * smoothstep(0.94, 1.01, y0) * (1.0 - smoothstep(1.38, 1.45, y0)) * (1.0 - smoothstep(0.15, 0.20, abs(bp.x))) * u_body.x;
         // (x * x, not pow(x, 2.0): HLSL's pow of a negative base is NaN)
         float hq = (y0 - 0.84) / 0.13;
         float hemK = exp(-hq * hq);
@@ -153,7 +158,7 @@ void fragment()
 
     // ---- the head: an orange ribbed beanie, a dark goggle strap, iridium gold-orange mirror lenses, a slate gaiter
     float tsMax = max(ts.r, max(ts.g, ts.b));
-    float inHead = step(length(hd3), 0.19);
+    float inHead = step(length(hd3), 0.19) * u_body.x;
     float beanieCut = mix(0.020, -0.028, smoothstep(-0.02, 0.05, hd3.z));
     float gogStrap = inHead * sstep(0.018, 0.012, abs(hd3.y - 0.002)) * step(-0.03, hd3.z) * sstep(0.32, 0.22, tsMax);
     float isBeanie = inHead * smoothstep(beanieCut - 0.005, beanieCut + 0.007, hd3.y) * sstep(0.32, 0.22, tsMax) * (1.0 - gogStrap);
@@ -196,7 +201,7 @@ void fragment()
     }
 
     // ---- the flat brown Tripo pack on the back (tl.z > 0.095) -> a matte dark ballistic-nylon freeride pack
-    float isBrownPack = step(0.095, tl.z) * smoothstep(0.38, 0.48, ts.r) * sstep(0.82, 0.72, ts.r) * smoothstep(0.14, 0.22, ts.b) * sstep(0.50, 0.40, ts.r - ts.b);
+    float isBrownPack = step(0.095, tl.z) * smoothstep(0.38, 0.48, ts.r) * sstep(0.82, 0.72, ts.r) * smoothstep(0.14, 0.22, ts.b) * sstep(0.50, 0.40, ts.r - ts.b) * u_body.x;
     // crisp Gore-Tex micro-folds and a woven grid
     float fGrid = sin(bp.x * 260.0) * sin(bp.y * 260.0) * sat(1.4 - px * 180.0);
     float fold = 0.0024 * skN(bp.xy * 16.0 + bp.zz * vec2(12.0, 10.0)) * sat(1.6 - px * 50.0) + 0.00045 * fGrid;

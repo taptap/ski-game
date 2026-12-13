@@ -43,9 +43,26 @@ D.LEN0 = { thigh = 0.43, shin = 0.43, uarm = 0.30, farm = 0.26, grip = 0.075, hi
     ankle = 0.16, spine = 0.25, chest = 0.25, neck = 0.085, head = 0.065, pole = 1.14, basket = 1.05 }
 -- (身体比例 b: legs 3.5 cm shorter, boots 1.5 cm lower, trunk 2 cm longer, shoulders 2 cm lower)
 D.PROPB = { thigh = 0.415, shin = 0.41, ankle = 0.145, spine = 0.27, shD = 0.07 }
+-- The body (-skier=classic | anime launch option, default anime; figures/SkierView.lua draws it). The anime body
+-- (tools/bake/bake_skier_fbx.js) has her own arms and shoulders, measured off her mesh: stretched to the classic
+-- lengths her short puffy sleeves came out long and thick, and the classic shoulder sat 2.8 cm higher under the neck
+-- than hers, which shrugged them. Her legs and trunk keep PROPB. The bind pose is solve(P0) with these lengths
+-- (SkierPose), baked into her model from assets/Data/Figures/anime_bind.json (scripts/dev/DumpBind.lua).
+D.BODIES = { classic = true, anime = true }
+D.BODY = "anime"
+for _, a in ipairs(GetArguments and GetArguments() or {}) do
+    local name = a:match("^%-skier=(.+)$")
+    if name then
+        if D.BODIES[name] then D.BODY = name else print("[skier] unknown -skier=" .. name .. ", using " .. D.BODY) end
+    end
+end
+D.PROP_ANIME = { uarm = 0.209, farm = 0.168, grip = 0.096, shW = 0.148, shD = 0.089 }
 D.LEN = {}
 for k, v in pairs(D.LEN0) do D.LEN[k] = v end
 for k, v in pairs(D.PROPB) do D.LEN[k] = v end
+if D.BODY == "anime" then
+    for k, v in pairs(D.PROP_ANIME) do D.LEN[k] = v end
+end
 D.PROP = "b"
 
 -- ---------------------------------------------------------------- the pose's defaults (P0) and the stateless sec (SEC0)
